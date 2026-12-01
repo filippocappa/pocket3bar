@@ -424,13 +424,82 @@ final class Model: ObservableObject {
         // extra light or wake-up; outside calls it's only watched while Pocket3Bar uses it.
         if busy != cameraWasBusy { tracker.watchCall(gesturesOn && busy) }
         defer { cameraWasBusy = busy }
-        guard busy, !cameraWasBusy else { return }
-        debugLog("another app turned the camera on")
-        if serverDown || state == nil { refresh() }
         let now = CACurrentMediaTime()
-        if autoOpen, now - lastAutoOpen > 300 {   // at most once every 5 minutes
-            lastAutoOpen = now
-            onMeetingStart?()
+        if busy {
+            meetingQuietSince = nil
+            guard !inMeeting else { return }
+            inMeeting = true
+            debugLog("another app turned the camera on")
+            if serverDown || state == nil { refresh() }
+            if autoOpen, now - lastAutoOpen > 300 {   // at most once every 5 minutes
+                lastAutoOpen = now
+                onMeetingStart?()
+            }
+            meetingStarted()
+        } else if inMeeting {
+            // Apps let go of the camera for a moment when you switch cameras or rooms: only
+            // count it as over once it's been off for 5 seconds.
+            guard let q = meetingQuietSince else { meetingQuietSince = now; return }
+            guard now - q >= 5 else { return }
+            inMeeting = false; meetingQuietSince = nil
+            debugLog("the other app let go of the camera: meeting over")
+            meetingEnded()
+        }
+    }
+
+    // MARK: Meeting actions
+    private var inMeeting = false, meetingQuietSince: Double?
+    private var beforeMeeting: (pan: Double, tilt: Double, zoom: Double, following: Bool, holding: Bool)?
+    /// What to do when a meeting turns the camera on: "none", "follow", or "shot1"…"shot4".
+    @Published var meetingStartAction = UserDefaults.standard.string(forKey: "meetingStart") ?? "none" {
+        didSet { UserDefaults.standard.set(meetingStartAction, forKey: "meetingStart") }
+    }
+    /// And when it's over: "none", "stop-follow", "away", or "back" (to how it was before).
+    @Published var meetingEndAction = UserDefaults.standard.string(forKey: "meetingEnd") ?? "none" {
+        didSet { UserDefaults.standard.set(meetingEndAction, forKey: "meetingEnd") }
+    }
+
+    private func meetingStarted() {
+        let act = meetingStartAction
+        Task { @MainActor in
+            if state == nil { await run(nil) }
+            guard let s = state else { return }
+            beforeMeeting = (s.target?[0] ?? s.pan, s.target?[1] ?? s.tilt, s.zoom, trackMode == .on, s.hold)
+            guard act != "none" else { return }
+            // Parked at the ceiling: you asked for a shot when calls start, so come back down.
+            if turnedAway { forgetAway() }
+            if act == "follow" {
+                debugLog("meeting started: Follow me")
+                if framing != .follow { setFraming(.follow) }
+            } else if act.hasPrefix("shot"), let i = Int(act.dropFirst(4)) {
+                guard s.presets[String(i)] != nil else { debugLog("meeting started: shot \(i) is empty, nothing to do"); return }
+                debugLog("meeting started: shot \(i)")
+                preset(i, save: false)
+            }
+        }
+    }
+
+    private func meetingEnded() {
+        let act = meetingEndAction, before = beforeMeeting
+        beforeMeeting = nil
+        guard act != "none" else { return }
+        debugLog("meeting over: \(act)")
+        switch act {
+        case "stop-follow":
+            if trackMode == .on { setFraming(.hold) }
+        case "away":
+            if !turnedAway { privacy() }
+        case "back":
+            guard let b = before else { return }
+            forgetAway()
+            if trackMode == .on && !b.following { setTracking(.off) }
+            Task { @MainActor in
+                if b.following { setFraming(.follow); return }
+                await run("api/goto", ["pan": b.pan, "tilt": b.tilt])
+                if let z = state?.zoom, abs(z - b.zoom) > 0.05 { await run("api/zoom", ["zoom": b.zoom]) }
+                if !b.holding { await run("api/release") }
+            }
+        default: break
         }
     }
 
@@ -2530,6 +2599,36 @@ struct SettingsPage: View {
                     toggle("Live preview in the menu", $m.previewOn)
                     Divider()
                     toggle("Open when a meeting starts", $m.autoOpen)
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("When a meeting starts").font(.system(size: 12))
+                            Spacer()
+                            Picker("", selection: $m.meetingStartAction) {
+                                Text("Do nothing").tag("none")
+                                Text("Follow me").tag("follow")
+                                ForEach(1...4, id: \.self) { i in
+                                    Text(m.state?.presets[String(i)] == nil ? "Shot \(i) (empty)" : "Go to shot \(i)").tag("shot\(i)")
+                                }
+                            }
+                            .fixedSize()
+                        }
+                        HStack {
+                            Text("When it ends").font(.system(size: 12))
+                            Spacer()
+                            Picker("", selection: $m.meetingEndAction) {
+                                Text("Do nothing").tag("none")
+                                Text("Stop Follow me").tag("stop-follow")
+                                Text("Turn away").tag("away")
+                                Text("Go back to before").tag("back")
+                            }
+                            .fixedSize()
+                        }
+                        Text("A meeting is any app turning the camera on (Zoom, Meet, Teams, FaceTime…). It's over once the camera has been off for 5 seconds.")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .labelsHidden().pickerStyle(.menu).controlSize(.small)
                     Divider()
                     toggle("Open at login", Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) }))
                 }
