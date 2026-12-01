@@ -2614,7 +2614,7 @@ struct RoomCloud {
 }
 
 final class Room: ObservableObject {
-    @Published var stops: [ScanStop] = []
+    @Published var stops: [ScanStop] = Depth.loadLast()
     @Published var cloud: RoomCloud?
     @Published var status: String?
     @Published var busy = false
@@ -2717,6 +2717,23 @@ enum Depth {
         return Map(d: out, w: w, h: h, rect: CGRect(x: rect.minX * sx, y: rect.minY * sy, width: rect.width * sx, height: rect.height * sy))
     }
 
+    /// The last scan, as saved by `save`, so the 3D can be rebuilt without scanning again.
+    static func loadLast() -> [ScanStop] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: scanDir, includingPropertiesForKeys: nil) else { return [] }
+        return files.filter { $0.pathExtension == "json" }.compactMap { url -> ScanStop? in
+            guard let d = try? Data(contentsOf: url),
+                  let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  let pan = m["pan"] as? Double, let tilt = m["tilt"] as? Double, let half = m["half"] as? Double,
+                  let src = CGImageSourceCreateWithURL(url.deletingPathExtension().appendingPathExtension("jpg") as CFURL, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+            let edges = (m["edges"] as? [[Double]] ?? []).filter { $0.count == 5 }.map {
+                Edge(a: CGPoint(x: $0[0], y: $0[1]), b: CGPoint(x: $0[2], y: $0[3]), vertical: $0[4] > 0)
+            }
+            return ScanStop(pan: pan, tilt: tilt, image: img, edges: edges, half: half)
+        }.sorted { $0.pan < $1.pan }
+    }
+
     /// Solves M x = r (n × n, row-major) by Gaussian elimination; nil if it's singular.
     static func solve(_ M: [Double], _ r: [Double], _ n: Int) -> [Double]? {
         var a = M, b = r
@@ -2751,6 +2768,11 @@ enum Depth {
             CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
         }
         write(s.image, "view\(name).jpg", "public.jpeg" as CFString)
+        let meta: [String: Any] = ["pan": s.pan, "tilt": s.tilt, "half": s.half,
+                                   "edges": s.edges.map { [$0.a.x, $0.a.y, $0.b.x, $0.b.y, $0.vertical ? 1 : 0] }]
+        if let j = try? JSONSerialization.data(withJSONObject: meta) {
+            try? j.write(to: scanDir.appendingPathComponent("view\(name).json"))
+        }
         // Depth of the picture's part of the map: white = near.
         let x0 = Int(m.rect.minX.rounded(.up)), y0 = Int(m.rect.minY.rounded(.up))
         let w = Int(m.rect.maxX) - x0, h = Int(m.rect.maxY) - y0
@@ -2854,6 +2876,11 @@ enum Depth {
             // gently towards the usual values, so a view that overlaps little can't run off.
             for k in 0..<n {
                 add([2 * k], [1], A0, k == c0 ? 100 : 0.01); add([2 * k + 1], [1], B0, 0.01)
+            }
+            // Neighbouring views see much the same, so their scales shouldn't differ wildly:
+            // this keeps the end views (one neighbour, next to the gap) from running off.
+            for k in 0..<(n - 1) {
+                add([2 * k, 2 * k + 2], [1, -1], 0, 0.02); add([2 * k + 1, 2 * k + 3], [1, -1], 0, 0.02)
             }
             guard let x = solve(M, r, 2 * n) else { break }
             for k in 0..<n where x[2 * k] > 0.05 { views[k].a = Float(x[2 * k]); views[k].b = Float(x[2 * k + 1]) }
