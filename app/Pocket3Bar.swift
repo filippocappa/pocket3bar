@@ -477,6 +477,7 @@ struct TrackDebug {
     var ex: Double?, ey: Double?, vpan = 0.0, vtilt = 0.0
     var state = "", following = false, mirrored = false, span = ""
     var looks = 0.0, faceMs = 0.0, bodyMs: Double?, handMs: Double?
+    var horizon: Double?   // degrees, Vision's guess; positive = rises to the right
 }
 
 final class DebugFeed: ObservableObject {
@@ -515,7 +516,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     // Debug window: everything it found, about 12 times a second. Costs nothing when closed.
     var debugOn = false
     var onDebug: ((TrackDebug) -> Void)?
-    private var dbg = TrackDebug(), lastDebugLog = 0.0
+    private var dbg = TrackDebug(), lastDebugLog = 0.0, lastHorizon = 0.0
     private var crop = (left: 0.0, top: 0.0, wv: 1.0, hv: 1.0)
 
     private var snap: ((Data?) -> Void)?, snapSkip = 0
@@ -853,7 +854,19 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             glideStop()
             state = mode == .paused ? "Paused while you point the camera" : "Follow me is off: only watching"
         }
-        if debugOn { publishDebug(px, now, state, seen != nil) }
+        if debugOn {
+            // Is the picture level? Vision guesses from the lines in the room, once a second.
+            if now - lastHorizon >= 1 {
+                lastHorizon = now
+                let h = VNDetectHorizonRequest()
+                try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([h])
+                if let a = h.results?.first?.angle {
+                    let deg = Double(a) * 180 / .pi
+                    dbg.horizon = dbg.horizon.map { $0 * 0.5 + deg * 0.5 } ?? deg
+                } else { dbg.horizon = nil }
+            }
+            publishDebug(px, now, state, seen != nil)
+        }
 
         if now - lastUI > 0.1 {
             lastUI = now
@@ -1038,8 +1051,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         DispatchQueue.main.async { self.onDebug?(d) }
         if now - lastDebugLog > 1 {
             lastDebugLog = now
-            debugLog(String(format: "debug: %@ | faces %d (%@) | box %@ | ex %@ | speed %.1f/%.1f | %.0f looks/s, face %.0f ms | hands: %@",
-                            state, d.faces.count, fresh ? "seen" : "not seen",
+            debugLog(String(format: "debug: %@ | horizon %@ | faces %d (%@) | box %@ | ex %@ | speed %.1f/%.1f | %.0f looks/s, face %.0f ms | hands: %@",
+                            state, d.horizon.map { String(format: "%+.1f°", $0) } ?? "-",
+                            d.faces.count, fresh ? "seen" : "not seen",
                             d.face.map { String(format: "x %.2f y %.2f w %.2f h %.2f", $0.minX, $0.minY, $0.width, $0.height) } ?? "-",
                             d.ex.map { String(format: "%+.2f", $0) } ?? "-", d.vpan, d.vtilt, d.looks, d.faceMs,
                             d.hands.isEmpty ? "none" : d.hands.map { $0.note }.joined(separator: "; ")))
@@ -1812,6 +1826,7 @@ final class HUD {   // main thread only
 struct DebugView: View {
     @ObservedObject var feed: DebugFeed
     @ObservedObject var m: Model
+    @AppStorage("debugGrid") private var grid = true
 
     var body: some View {
         let d = feed.d
@@ -1843,6 +1858,28 @@ struct DebugView: View {
     private func draw(_ c: GraphicsContext, _ d: TrackDebug, _ s: CGSize) {
         func P(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * s.width, y: p.y * s.height) }
         func R(_ r: CGRect) -> CGRect { CGRect(x: r.minX * s.width, y: r.minY * s.height, width: r.width * s.width, height: r.height * s.height) }
+        if grid {
+            // A level grid (thirds, plus a stronger middle line) to judge the picture against.
+            var g = Path()
+            for f in [1.0 / 3, 2.0 / 3] {
+                g.move(to: CGPoint(x: 0, y: s.height * f)); g.addLine(to: CGPoint(x: s.width, y: s.height * f))
+                g.move(to: CGPoint(x: s.width * f, y: 0)); g.addLine(to: CGPoint(x: s.width * f, y: s.height))
+            }
+            c.stroke(g, with: .color(.white.opacity(0.3)), lineWidth: 1)
+            var mid = Path()
+            mid.move(to: CGPoint(x: 0, y: s.height / 2)); mid.addLine(to: CGPoint(x: s.width, y: s.height / 2))
+            c.stroke(mid, with: .color(.white.opacity(0.7)), lineWidth: 1)
+            // Vision's guess at the room's horizon, through the middle.
+            if let h = d.horizon {
+                let a = h * .pi / 180, r = s.width * 0.42, cx = s.width / 2, cy = s.height / 2
+                var l = Path()
+                l.move(to: CGPoint(x: cx - cos(a) * r, y: cy + sin(a) * r))
+                l.addLine(to: CGPoint(x: cx + cos(a) * r, y: cy - sin(a) * r))
+                c.stroke(l, with: .color(.cyan), lineWidth: 2)
+                c.draw(Text(String(format: "%+.1f°", h)).font(.system(size: 11, weight: .bold)).foregroundStyle(.cyan),
+                       at: CGPoint(x: cx + cos(a) * r, y: cy - sin(a) * r - 4), anchor: .bottomTrailing)
+            }
+        }
         // Where it aims the eyes, and the box where it doesn't bother moving.
         let dead = R(d.dead)
         c.stroke(Path(dead), with: .color(.yellow.opacity(0.7)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
@@ -1934,6 +1971,15 @@ struct DebugView: View {
                         .controlSize(.small)
                     if let ms = d.handMs { row("hand look", String(format: "%.0f ms, 4 a second", ms)) }
                     Text("Hold an open hand still, fingers up, for a second.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Level").font(.system(size: 11, weight: .semibold))
+                    Toggle("Level grid", isOn: $grid).toggleStyle(.switch).controlSize(.mini)
+                    row("picture tilt", d.horizon.map { abs($0) < 0.5 ? "level" :
+                        String(format: "%.1f° %@", abs($0), $0 > 0 ? "up to the right" : "down to the right") } ?? "can't tell")
+                    row("horizon setting", m.state.map { "\(Int($0.roll))°" } ?? "–")
+                    Text("Cyan line: Vision's guess at the room's horizon, from its lines (an estimate: a tilted shelf can fool it). The gimbal keeps the picture level on its own, however the camera is mounted, so if it's off with the horizon setting at 0°, straighten it with Tilt horizon.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 4) {
