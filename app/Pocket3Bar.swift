@@ -261,11 +261,19 @@ final class Model: ObservableObject {
         if wasFollowing { setTracking(.off) }
         let home = (s0.target?[0] ?? s0.pan, s0.target?[1] ?? s0.tilt), zoom0 = s0.zoom
         let lo = s0.ranges.pan[0], hi = s0.ranges.pan[1]
-        var pans = Array(stride(from: lo, through: hi, by: 25))
-        if abs(home.0 - hi) < abs(home.0 - lo) { pans.reverse() }   // start at the nearer end
-        // Two rings: level, then 20° down and back, so the floor is in the pictures too
-        // (level only sees 25° down). The two overlap by a few degrees, to join them up.
+        // A picture covers about 79° across and 50° up and down. Rings every 20° of pan, so each
+        // bit of wall is in two or three pictures (that's what holds their sizes together):
+        // level, 20° down (the floor), 30° up (the tops of the walls), and 60° up every 40°
+        // (the ceiling). Each ring goes back the way the one before came.
+        func ring(_ step: Double) -> [Double] {
+            var r = Array(stride(from: lo, through: hi, by: step))
+            if hi - r.last! > step / 3 { r.append(hi) }
+            return r
+        }
+        var pans = ring(20), top = ring(40)
+        if abs(home.0 - hi) < abs(home.0 - lo) { pans.reverse(); top.reverse() }   // start at the nearer end
         let stopsAt: [(Double, Double)] = pans.map { ($0, 0) } + pans.reversed().map { ($0, -20) }
+            + pans.map { ($0, 30) } + top.reversed().map { ($0, 60) }
         room.busy = true; room.cloud = nil; room.show3D = false
         tracker.keepOpen(true)
         Task { @MainActor in
@@ -331,8 +339,7 @@ final class Model: ObservableObject {
                 let c = try await Task.detached(priority: .userInitiated) { try Depth.build(stops) }.value
                 room.cloud = c
                 room.show3D = true
-                let left = c.blank.isEmpty ? "" : " Left out \(c.blank.count) of bare wall up close (" + c.blank.map { String(format: "%.0f°", $0) }.joined(separator: ", ") + ")."
-                room.status = "\(c.count / 1000)k points from \(stops.count - c.blank.count) views. Drag to turn it, scroll to zoom." + left
+                room.status = "\(c.count / 1000)k points from \(stops.count) views. Drag to turn it, scroll to zoom."
                     + (c.box.isEmpty ? "" : " Yellow: the room's outline (dashed where the camera couldn't see).")
                     + (c.box.count == 4 ? String(format: " About %.1f × %.1f m", simd_distance(c.box[0], c.box[1]), simd_distance(c.box[1], c.box[2]))
                        + (c.floor > 0 ? String(format: ", the camera %.1f m above the floor", c.floor) : "") + " (roughly: ±15%)." : "")
@@ -2625,7 +2632,6 @@ struct ScanStop { let pan: Double; let tilt: Double; let image: CGImage; let edg
 struct RoomCloud {
     let id = UUID()
     var xyz: [Float] = [], rgb: [Float] = []
-    var blank: [Double] = []   // views left out: bare wall up close
     var view: [UInt8] = []     // which view each point came from
     var box: [SIMD2<Float>] = []   // the room's outline from above (x, z), when one was found
     var edgeXYZ: [Float] = [], edgeRGB: [Float] = []
@@ -2740,7 +2746,8 @@ enum Depth {
     /// have no depth (the neighbouring views cover them).
     struct Map {
         var d: [Float], w: Int, h: Int, rect: CGRect
-        var flat: [Bool] = []   // a level surface facing up (floor, desk, bed), from the model's normals
+        var flat: [Bool] = []    // a level surface (floor, desk, bed, ceiling), from the model's normals
+        var edgeOn: [Bool] = []  // a surface seen almost side-on: its depth smears out along the view
         /// At (u, v), 0–1 across the picture, top-left origin.
         func at(_ u: Double, _ v: Double) -> Float? {
             let x = Int(rect.minX + u * rect.width), y = Int(rect.minY + v * rect.height)
@@ -2785,18 +2792,22 @@ enum Depth {
         } }
         guard den > 0, scale > 0 else { return nil }
         let t = num / den
-        var d = [Float](repeating: 0, count: W * H), flat = [Bool](repeating: false, count: W * H)
+        var d = [Float](repeating: 0, count: W * H), flat = [Bool](repeating: false, count: W * H), edgeOn = flat
         // Normals are x right, y down, z ahead of the camera; up in the room is −y tipped by the tilt.
         let N = nm.dataPointer.assumingMemoryBound(to: Float16.self), ns = nm.strides.map(\.intValue)
         let cp = Float(cos(pitch)), sp = Float(sin(pitch))
         for y in 0..<H { for x in 0..<W where ok(x, y) {
             let z = (pt(x, y, 2) + t) * scale
             if z > 0.05 { d[y * W + x] = Float(1 / z) }
-            let up = -cp * Float(N[y * ns[1] + x * ns[2] + ns[3]]) + sp * Float(N[y * ns[1] + x * ns[2] + 2 * ns[3]])
+            let o = y * ns[1] + x * ns[2]
+            let nx = Float(N[o]), ny = Float(N[o + ns[3]]), nz = Float(N[o + 2 * ns[3]])
+            let up = -cp * ny + sp * nz
             flat[y * W + x] = abs(up) > 0.9
+            let a = Float(xn(x)), b = Float(yn(y))
+            edgeOn[y * W + x] = abs(nx * a + ny * b + nz) < 0.2 * (a * a + b * b + 1).squareRoot() * (nx * nx + ny * ny + nz * nz).squareRoot()
         } }
         var m = Map(d: d, w: W, h: H, rect: CGRect(x: -x0 * k, y: 0, width: Double(img.width) * k, height: Double(H)))
-        m.flat = flat
+        m.flat = flat; m.edgeOn = edgeOn
         return m
     }
 
@@ -2971,7 +2982,6 @@ enum Depth {
             func inv(_ u: Double, _ y: Double) -> Float? { map.at(u, y).map { $0 * k } }
         }
         var views: [View] = []
-        var blank: [Double] = []
         // The last scan's files are replaced afterwards, not before: they may be what's being rebuilt.
         let old = (try? FileManager.default.contentsOfDirectory(at: scanDir, includingPropertiesForKeys: nil)) ?? []
         var kept = Set<String>()
@@ -2981,9 +2991,6 @@ enum Depth {
             guard let m = map(model, s.image, s.half, pitch: s.tilt * .pi / 180) else { continue }
             save(s, m)
             let person = Mask(person: s.image)
-            // A view of bare wall a hand away (next to the camera) has nothing for the depth
-            // model to go on: it makes up a slope that runs off for metres. Leave it out.
-            if s.edges.count < 20 && person == nil { blank.append(s.pan); continue }
             let w = s.image.width, h = s.image.height
             var rgb = [UInt8](repeating: 0, count: w * h * 4)
             if let c = CGContext(data: &rgb, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
@@ -3137,7 +3144,6 @@ enum Depth {
             return (best?.0 ?? -1, second?.0)
         }
         var out = RoomCloud()
-        out.blank = blank
         var plan: [(Float, Float, Int)] = []   // seen from above, wall height only: for checking
         var wallish: [Bool] = []   // per point: above the camera and not a person, so most likely wall
         out.note = views.map { String(format: "%.0f/%.0f°: ×%.2f", $0.s.pan, $0.s.tilt, 1 / $0.k) }.joined(separator: ", ")
@@ -3155,10 +3161,7 @@ enum Depth {
                     let (own, next) = owners(r)
                     guard own == k else { continue }
                     let i = py * m.w + px, d = m.d[i]
-                    guard d > 0, m.d[i + 1] > 0, m.d[i - 1] > 0, m.d[i + m.w] > 0, m.d[i - m.w] > 0 else { continue }
-                    // Skip the smear between a near thing and what's behind it.
-                    let gr = max(abs(m.d[i + 1] - m.d[i - 1]), abs(m.d[i + m.w] - m.d[i - m.w]))
-                    guard gr < 0.06 * d else { continue }
+                    guard d > 0 else { continue }
                     var inv = v.k * d
                     // Towards the join with the next view, blend in what that view says (half
                     // and half at the join), so neighbouring views meet without a step.
@@ -3169,11 +3172,25 @@ enum Depth {
                         let wj = Float(min(0.5, 0.5 * tk / max(1e-6, tj)))
                         inv = inv * (1 - wj) + invj * wj
                     }
-                    guard inv > 0.12 else { continue }    // further than ~8 m: noise
-                    let p = r * Double(1 / inv)
+                    var p = r * Double(1 / inv)
+                    // The floor is flat and its height known: a level pixel near it goes exactly
+                    // on it, where its direction meets the floor. (Seen this low and slanting,
+                    // the model's depth for the floor is its worst.)
+                    if let fh = floorH, m.flat[i], r.y < -0.03, abs(-p.y - fh) < 0.2 * fh, !v.isPerson(u, y) {
+                        p = r * (fh / -r.y)
+                        guard simd_length(p) < 8 else { continue }
+                    } else {
+                        // Skip the smear between a near thing and what's behind it, and
+                        // surfaces seen side-on (they smear out towards the camera).
+                        guard m.d[i + 1] > 0, m.d[i - 1] > 0, m.d[i + m.w] > 0, m.d[i - m.w] > 0, !m.edgeOn[i] else { continue }
+                        let gr = max(abs(m.d[i + 1] - m.d[i - 1]), abs(m.d[i + m.w] - m.d[i - m.w]))
+                        // Further than ~8 m: noise. Nearer than 40 cm: the monitor's edge, or
+                    // something out of focus beside the camera.
+                    guard gr < 0.06 * d, inv > 0.12, inv < 2.5 else { continue }
+                    }
                     out.xyz += [Float(p.x), Float(p.y), Float(p.z)]
                     out.view.append(UInt8(k))
-                    wallish.append(r.y > 0.12 && !v.isPerson(u, y))
+                    wallish.append(r.y > 0.12 && !m.flat[i] && !v.isPerson(u, y))
                     let ci = (min(h - 1, Int(y * Double(h))) * w + min(w - 1, Int(u * Double(w)))) * 4
                     out.rgb += [Float(v.rgb[ci]) / 255, Float(v.rgb[ci + 1]) / 255, Float(v.rgb[ci + 2]) / 255]
                 }
@@ -3205,7 +3222,7 @@ enum Depth {
             out.floor = Float(h)
             out.note += String(format: "; floor %.2f m below the camera (views agree within %.0f cm)", h, floorSpread * 100)
         }
-        for i in stride(from: 0, to: out.xyz.count, by: 3 * 4) where out.xyz[i + 1] > 0.12 * (out.xyz[i] * out.xyz[i] + out.xyz[i + 2] * out.xyz[i + 2]).squareRoot() {
+        for i in stride(from: 0, to: out.xyz.count, by: 3 * 4) where wallish[i / 3] {
             plan.append((out.xyz[i], out.xyz[i + 2], Int(out.view[i / 3])))
         }
         writePlan(plan, views.count, box: out.box)
@@ -3224,16 +3241,18 @@ enum Depth {
         guard P.count > 2000 else { return "no box (too few wall points)" }
         let radii = P.map { simd_length($0) }.sorted()
         let R = radii[radii.count * 99 / 100]
-        // 1. Which way the walls run.
+        // 1. Which way the walls run. Each point counts for the wall it covers: a wall half a
+        //    metre away fills a picture with points, one across the room only a few.
         let bin: Float = 0.05, nb = Int(2 * R / bin) + 2
+        let wt = P.map { min(simd_length_squared($0), 16) }
         var best = (score: -1.0, deg: Float(0))
         for deg in stride(from: Float(0), to: 90, by: 0.5) {
             let c = cos(deg * .pi / 180), s = sin(deg * .pi / 180)
-            var ha = [Int](repeating: 0, count: nb), hb = ha
-            for p in P {
+            var ha = [Float](repeating: 0, count: nb), hb = ha
+            for (p, w) in zip(P, wt) {
                 let a = p.x * c + p.y * s, b = -p.x * s + p.y * c
-                ha[min(nb - 1, max(0, Int((a + R) / bin)))] += 1
-                hb[min(nb - 1, max(0, Int((b + R) / bin)))] += 1
+                ha[min(nb - 1, max(0, Int((a + R) / bin)))] += w
+                hb[min(nb - 1, max(0, Int((b + R) / bin)))] += w
             }
             let score = (ha + hb).reduce(0.0) { $0 + Double($1 * $1) }
             if score > best.score { best = (score, deg) }
