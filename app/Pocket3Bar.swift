@@ -442,15 +442,31 @@ final class Model: ObservableObject {
         return state?.hold == true ? .hold : .free
     }
 
+    /// Where the camera was, and its zoom, when Follow me was switched on: switching it off
+    /// goes back there. Pointing the camera by hand meanwhile forgets it.
+    private var beforeFollow: (pan: Double, tilt: Double, zoom: Double)?
+
     func setFraming(_ f: Framing) {
         forgetAway()
+        let wasFollowing = framing == .follow
         switch f {
         case .follow:
+            if !wasFollowing, let s = state {
+                beforeFollow = (s.target?[0] ?? s.pan, s.target?[1] ?? s.tilt, s.zoom)
+            }
             setTracking(.on)
         case .hold:
+            let back = wasFollowing ? beforeFollow : nil
+            beforeFollow = nil
             setTracking(.off)
-            if let s = state { post("api/goto", ["pan": s.pan, "tilt": s.tilt]) }
+            if let b = back {
+                Task {
+                    await run("api/zoom", ["zoom": b.zoom])
+                    await run("api/goto", ["pan": b.pan, "tilt": b.tilt])
+                }
+            } else if let s = state { post("api/goto", ["pan": s.pan, "tilt": s.tilt]) }
         case .free:
+            beforeFollow = nil
             setTracking(.off)
             post("api/release")
         }
@@ -458,7 +474,7 @@ final class Model: ObservableObject {
 
     // manual control
     /// Pointing the camera by hand ends Follow me; the camera then holds the new shot.
-    func pauseTracking() { if trackMode != .off { setTracking(.off) } }
+    func pauseTracking() { beforeFollow = nil; if trackMode != .off { setTracking(.off) } }
 
     /// Click to point: turn so the spot (x, y) of the 16:9 picture (0–1, top-left origin)
     /// ends up in the middle.
@@ -1312,10 +1328,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         req.maximumHandCount = 2
         try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
         // A hand on, in front of or next to the face (chin on your palm, scratching your head)
-        // doesn't count: it has to be raised clear of it, at least half a face width away.
+        // doesn't count: it has to be raised clear of it, about a third of a face width away.
         // A hand in front of the face hides it, so use where it was in the last few seconds.
         let ref = face ?? (now - lastFaceAt < 5 ? lastFaceBox : nil)
-        let near = ref.map { $0.insetBy(dx: -$0.width * 0.5, dy: -$0.height * 0.25) }
+        let near = ref.map { $0.insetBy(dx: -$0.width * 0.3, dy: -$0.height * 0.25) }
         // Vision sometimes finds the same hand twice: of two that overlap, keep the surer one.
         var hands: [(VNHumanHandPoseObservation, CGRect)] = []
         for h in (req.results ?? []).sorted(by: { $0.confidence > $1.confidence }) {
