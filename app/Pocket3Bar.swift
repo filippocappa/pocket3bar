@@ -262,6 +262,9 @@ final class Model: ObservableObject {
         let lo = s0.ranges.pan[0], hi = s0.ranges.pan[1]
         var pans = Array(stride(from: lo, through: hi, by: 25))
         if abs(home.0 - hi) < abs(home.0 - lo) { pans.reverse() }   // start at the nearer end
+        // Two rings: level, then 20° down and back, so the floor is in the pictures too
+        // (level only sees 25° down). The two overlap by a few degrees, to join them up.
+        let stopsAt: [(Double, Double)] = pans.map { ($0, 0) } + pans.reversed().map { ($0, -20) }
         room.busy = true; room.cloud = nil; room.show3D = false
         tracker.keepOpen(true)
         Task { @MainActor in
@@ -271,32 +274,33 @@ final class Model: ObservableObject {
             // of the room isn't, and one fixed focus left one of them blurred.
             await run("api/focus", ["auto": true])
             var got: [ScanStop] = []
-            for (i, p) in pans.enumerated() {
-                room.status = "Looking round: \(i + 1) of \(pans.count)…"
+            for (i, (p, tilt)) in stopsAt.enumerated() {
+                room.status = "Looking round: \(i + 1) of \(stopsAt.count)…"
                 // Wait until it's really there (the first move can be most of a turn; "moving"
                 // can still say false just after the request), then let the picture settle.
                 // Check again after settling: once a stop meant for 190° was taken at 208°, which
                 // doubled everything at its joins. If it isn't there, send it again (twice at most).
-                var at = (p, 0.0)
+                var at = (p, tilt)
                 for attempt in 0..<3 {
-                    await run("api/goto", ["pan": p, "tilt": 0])
+                    await run("api/goto", ["pan": p, "tilt": tilt])
                     let t0 = CACurrentMediaTime()
                     repeat {
                         try? await Task.sleep(nanoseconds: 250_000_000)
                         await run(nil)
-                    } while ((state?.moving ?? false) || abs((state?.pan ?? p) - p) > 1.5) && CACurrentMediaTime() - t0 < 10
+                    } while ((state?.moving ?? false) || abs((state?.pan ?? p) - p) > 1.5 || abs((state?.tilt ?? tilt) - tilt) > 1.5)
+                        && CACurrentMediaTime() - t0 < 10
                     let waited = CACurrentMediaTime() - t0
                     try? await Task.sleep(nanoseconds: 1_600_000_000)   // picture and focus settle
                     await run(nil)
-                    at = (state?.pan ?? p, state?.tilt ?? 0)
-                    if abs(at.0 - p) <= 2 { break }
+                    at = (state?.pan ?? p, state?.tilt ?? tilt)
+                    if abs(at.0 - p) <= 2 && abs(at.1 - tilt) <= 2 { break }
                     debugLog(String(format: "room scan: asked for %.0f°, still at %.1f° after %.1f s (try %d)", p, at.0, waited + 1.6, attempt + 1))
                 }
                 let t = tracker
                 let (img, edges) = await withCheckedContinuation { c in t.grab { c.resume(returning: ($0, $1)) } }
                 if let img {
                     got.append(ScanStop(pan: at.0, tilt: at.1, image: img, edges: edges, half: Lens.picture(portrait: tracker.portraitVideo).x))
-                    room.stops = got.sorted { $0.pan < $1.pan }
+                    room.stops = got.sorted { ($0.tilt < -8 ? 1 : 0, $0.pan) < ($1.tilt < -8 ? 1 : 0, $1.pan) }
                 }
             }
             tracker.keepOpen(false)
@@ -305,7 +309,7 @@ final class Model: ObservableObject {
             if !wasHolding { await run("api/release") }
             if wasFollowing { setTracking(.on) }
             room.busy = false
-            debugLog("room scan: \(got.count) views, " + got.map { String(format: "%.0f° (%d edges)", $0.pan, $0.edges.count) }.joined(separator: ", "))
+            debugLog("room scan: \(got.count) views, " + got.map { String(format: "%.0f°/%.0f° (%d edges)", $0.pan, $0.tilt, $0.edges.count) }.joined(separator: ", "))
             if got.isEmpty { room.status = "No pictures came from the camera."; return }
             room.status = "\(got.count) views, \(got.reduce(0) { $0 + $1.edges.count }) straight edges."
             if Depth.ready { buildRoom3D() }
@@ -2807,7 +2811,7 @@ enum Depth {
     static func save(_ s: ScanStop, _ m: Map) {
         let fm = FileManager.default
         try? fm.createDirectory(at: scanDir, withIntermediateDirectories: true)
-        let name = String(format: "%+04.0f", s.pan)
+        let name = fileName(s)
         func write(_ img: CGImage, _ file: String, _ type: CFString) {
             let url = scanDir.appendingPathComponent(file) as CFURL
             guard let d = CGImageDestinationCreateWithURL(url, type, 1, nil) else { return }
@@ -2829,7 +2833,7 @@ enum Depth {
         guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
                                   space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0), let img = ctx.makeImage() else { return }
         write(img, "depth\(name).png", "public.png" as CFString)
-        debugLog(String(format: "room 3D: view %.0f° nearness %.3f…%.3f", s.pan, lo, hi))
+        debugLog(String(format: "room 3D: view %.0f°/%.0f° nearness %.3f…%.3f", s.pan, s.tilt, lo, hi))
     }
 
     /// The views' pixels as points in one room. The camera only turns (it doesn't move), so
@@ -2840,7 +2844,13 @@ enum Depth {
     /// The gimbal's reported pan can be a degree or so off at a stop, which shows as things
     /// doubled where two pictures meet. Line each picture up with its neighbour (the turn
     /// that makes them match best, within ±3° of the reported one), outwards from the middle.
-    static func alignPans(_ stops: [ScanStop]) -> [ScanStop] {
+    static func alignPans(_ all: [ScanStop]) -> [ScanStop] {
+        // Each ring on its own: neighbours are the ones next to it at the same tilt.
+        let rows = Dictionary(grouping: all) { Int(($0.tilt / 10).rounded()) }
+        guard rows.count == 1 else {
+            return rows.keys.sorted(by: >).flatMap { alignPans(rows[$0]!) }
+        }
+        let stops = all.sorted { $0.pan < $1.pan }
         guard stops.count > 1, let T = stops.first?.half else { return stops }
         let W = 320, H = 180, asp = Double(H) / Double(W)
         let grays: [[Float]] = stops.map { s in
@@ -2898,6 +2908,20 @@ enum Depth {
         }
     }
 
+    /// Each view's local corrections are a grid of offsets across the picture (6 × 4).
+    static let GX = 6, GY = 4
+    /// The four grid nodes around (u, v) and their weights.
+    static func gridW(_ u: Double, _ v: Double) -> [(Int, Double)] {
+        let fx = min(1, max(0, u)) * Double(GX - 1), fy = min(1, max(0, v)) * Double(GY - 1)
+        let ix = min(GX - 2, Int(fx)), iy = min(GY - 2, Int(fy)), tx = fx - Double(ix), ty = fy - Double(iy)
+        return [(iy * GX + ix, (1 - tx) * (1 - ty)), (iy * GX + ix + 1, tx * (1 - ty)),
+                ((iy + 1) * GX + ix, (1 - tx) * ty), ((iy + 1) * GX + ix + 1, tx * ty)]
+    }
+    /// Files of one view: pan, and the tilt when it isn't level (the lower ring).
+    static func fileName(_ s: ScanStop) -> String {
+        String(format: "%+04.0f", s.pan) + (abs(s.tilt) > 3 ? String(format: "t%+03.0f", s.tilt) : "")
+    }
+
     static func build(_ given: [ScanStop]) throws -> RoomCloud {
         let stops = alignPans(given)
         let cfg = MLModelConfiguration()
@@ -2905,127 +2929,171 @@ enum Depth {
         let model = try VNCoreMLModel(for: MLModel(contentsOf: compiled, configuration: cfg))
         guard let T = stops.first?.half else { throw Failure(errorDescription: "no pictures to build from.") }
         let mid = stops.map(\.pan).reduce(0, +) / Double(stops.count)
+        let G = GX * GY
         struct View {
-            let s: ScanStop, map: Map, rgb: [UInt8], aspect: Double, yaw: Double
-            let person: Mask?, face: (d: Double, z: Double)?
-            var a: Float = 1.833, b: Float = 0.167   // nearness → 1/metres: 1 → 0.5 m, 0 → 6 m
+            let s: ScanStop, map: Map, rgb: [UInt8], aspect: Double, yaw: Double, pitch: Double
+            let person: Mask?, face: (d: Double, z: Double, u: Double, v: Double)?
+            var a: Float = 1.833
+            var g = [Float](repeating: 0.167, count: Depth.GX * Depth.GY)   // nearness → 1/metres: 1 → 0.5 m, 0 → 6 m
+            var fwd = SIMD3<Double>(0, 0, -1)
             func isPerson(_ u: Double, _ y: Double) -> Bool { person?.at(u, y) ?? false }
+            func off(_ u: Double, _ y: Double) -> Float { Depth.gridW(u, y).reduce(Float(0)) { $0 + g[$1.0] * Float($1.1) } }
         }
         var views: [View] = []
+        var blank: [Double] = []
         // The last scan's files are replaced afterwards, not before: they may be what's being rebuilt.
         let old = (try? FileManager.default.contentsOfDirectory(at: scanDir, includingPropertiesForKeys: nil)) ?? []
         var kept = Set<String>()
         for s in stops {
-            let name = String(format: "%+04.0f", s.pan)
+            let name = fileName(s)
             kept.formUnion(["view\(name).jpg", "view\(name).json", "depth\(name).png"])
             guard let m = map(model, s.image) else { continue }
+            save(s, m)
+            let person = Mask(person: s.image)
+            // A view of bare wall a hand away (next to the camera) has nothing for the depth
+            // model to go on: it makes up a slope that runs off for metres. Leave it out.
+            if s.edges.count < 20 && person == nil { blank.append(s.pan); continue }
             let w = s.image.width, h = s.image.height
             var rgb = [UInt8](repeating: 0, count: w * h * 4)
             if let c = CGContext(data: &rgb, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
                 c.draw(s.image, in: CGRect(x: 0, y: 0, width: w, height: h))
             }
-            views.append(View(s: s, map: m, rgb: rgb, aspect: Double(h) / Double(w), yaw: (s.pan - mid) * .pi / 180,
-                              person: Mask(person: s.image), face: face(s.image, m, T)))
-            save(s, m)
+            var v = View(s: s, map: m, rgb: rgb, aspect: Double(h) / Double(w), yaw: (s.pan - mid) * .pi / 180,
+                         pitch: s.tilt * .pi / 180, person: person, face: face(s.image, m, T))
+            let cp = cos(v.pitch), sp = sin(v.pitch)
+            v.fwd = SIMD3(cp * sin(v.yaw), sp, -cp * cos(v.yaw))
+            views.append(v)
         }
         for f in old where !kept.contains(f.lastPathComponent) { try? FileManager.default.removeItem(at: f) }
         guard !views.isEmpty else { throw Failure(errorDescription: "the depth model gave nothing back.") }
 
-        // Direction of (u, v) in a view, in the room, and back again.
+        // Direction of (u, v) in a view, in the room (1 ahead of that view), and back again.
+        // Tilt first (up is +), then pan (+ turns right).
         func ray(_ v: View, _ u: Double, _ y: Double) -> SIMD3<Double> {
             let x = (u - 0.5) * 2 * T, up = -(y - 0.5) * 2 * T * v.aspect
-            // pan + turns right: rotate about y by -yaw.
-            let c = cos(v.yaw), s = sin(v.yaw)
-            return SIMD3(x * c + s, up, x * s - c)    // z = -1 ahead
+            let cp = cos(v.pitch), sp = sin(v.pitch), c = cos(v.yaw), s = sin(v.yaw)
+            let y1 = up * cp + sp, z1 = up * sp - cp
+            return SIMD3(x * c - z1 * s, y1, x * s + z1 * c)
         }
-        func project(_ v: View, _ r: SIMD3<Double>) -> (Double, Double)? {
-            let c = cos(v.yaw), s = sin(v.yaw)
-            let x = r.x * c + r.z * s, z = -r.x * s + r.z * c
+        func project(_ v: View, _ r: SIMD3<Double>, margin: Double = 0.03) -> (Double, Double)? {
+            let cp = cos(v.pitch), sp = sin(v.pitch), c = cos(v.yaw), s = sin(v.yaw)
+            let x = r.x * c + r.z * s, z1 = -r.x * s + r.z * c
+            let up = r.y * cp + z1 * sp, z = -r.y * sp + z1 * cp
             guard z < -0.05 else { return nil }
-            let u = (x / -z) / (2 * T) + 0.5, y = 0.5 - (r.y / -z) / (2 * T * v.aspect)
-            guard u > 0.03, u < 0.97, y > 0.03, y < 0.97 else { return nil }
+            let u = (x / -z) / (2 * T) + 0.5, y = 0.5 - (up / -z) / (2 * T * v.aspect)
+            guard u > margin, u < 1 - margin, y > margin, y < 1 - margin else { return nil }
             return (u, y)
         }
-        // Each view's nearness is only relative, so each view gets a scale and offset (a, b)
-        // that make overlapping views agree, solved for all views at once: matching one
-        // neighbour at a time lets the errors pile up from view to view. A point's depth
-        // straight ahead differs between two views turned apart (by `f`, the cosine-like
-        // factor), and that difference is also what settles each view's offset.
-        struct Pair { let k: Int, j: Int; var dk: [Double] = [], dj: [Double] = [], f: [Double] = [] }
+        // Each view's nearness is only relative, so each view gets a scale and a smooth grid of
+        // offsets that make overlapping views agree, solved for all views at once (as in
+        // 360MonoDepth / PERF): one scale and offset per view can't undo a picture that bows
+        // in the middle. A point 1 ahead of view k is `f` ahead of view j.
+        struct Pair { let k: Int, j: Int; var dk: [Double] = [], dj: [Double] = [], f: [Double] = []
+                      var wk: [[(Int, Double)]] = [], wj: [[(Int, Double)]] = [] }
         var pairs: [Pair] = []
         for k in views.indices {
-            for j in (k + 1)..<min(views.count, k + 3) {
+            for j in (k + 1)..<views.count where simd_dot(views[k].fwd, views[j].fwd) > 0.3 {
                 var p = Pair(k: k, j: j)
-                for gy in stride(from: 0.04, to: 0.96, by: 0.02) {
-                    for gx in stride(from: 0.02, to: 0.98, by: 0.01) {
+                for gy in stride(from: 0.03, to: 0.97, by: 0.03) {
+                    for gx in stride(from: 0.02, to: 0.98, by: 0.015) {
                         let r = ray(views[k], gx, gy)
                         // Not on a person: they move between pictures, so they'd match up wrong.
                         guard !views[k].isPerson(gx, gy), let d = views[k].map.at(gx, gy), let q = project(views[j], r),
                               !views[j].isPerson(q.0, q.1), let dj = views[j].map.at(q.0, q.1) else { continue }
-                        // How far ahead of view j a point 1 ahead of view k is.
-                        let cj = cos(views[j].yaw), sj = sin(views[j].yaw)
-                        p.dk.append(Double(d)); p.dj.append(Double(dj)); p.f.append(r.x * sj - r.z * cj)
+                        p.dk.append(Double(d)); p.dj.append(Double(dj)); p.f.append(simd_dot(r, views[j].fwd))
+                        p.wk.append(gridW(gx, gy)); p.wj.append(gridW(q.0, q.1))
                     }
                 }
                 if p.dk.count >= 100 { pairs.append(p) }
             }
         }
-        let n = views.count, A0 = 1.833, B0 = 0.167
-        let c0 = views.indices.min { abs(views[$0].s.pan - mid) < abs(views[$1].s.pan - mid) }!
+        let n = views.count, N = n * (1 + G), A0 = 1.833, B0 = 0.167
+        func ia(_ k: Int) -> Int { k * (1 + G) }
+        func ig(_ k: Int, _ i: Int) -> Int { k * (1 + G) + 1 + i }
+        let c0 = views.indices.min { simd_length(views[$0].fwd - SIMD3(0, 0, -1)) < simd_length(views[$1].fwd - SIMD3(0, 0, -1)) }!
         var keep = pairs.map { [Bool](repeating: true, count: $0.dk.count) }
+        func residual(_ p: Pair, _ i: Int) -> Double {
+            let vk = views[p.k], vj = views[p.j]
+            let ok = p.wk[i].reduce(0.0) { $0 + Double(vk.g[$1.0]) * $1.1 }, oj = p.wj[i].reduce(0.0) { $0 + Double(vj.g[$1.0]) * $1.1 }
+            return Double(vk.a) * p.dk[i] + ok - p.f[i] * (Double(vj.a) * p.dj[i] + oj)
+        }
         for _ in 0..<3 {
-            var M = [Double](repeating: 0, count: 4 * n * n), r = [Double](repeating: 0, count: 2 * n)
+            var M = [Double](repeating: 0, count: N * N), r = [Double](repeating: 0, count: N)
             func add(_ idx: [Int], _ c: [Double], _ y: Double, _ w: Double) {
                 for (p, ip) in idx.enumerated() {
                     r[ip] += w * c[p] * y
-                    for (q, iq) in idx.enumerated() { M[ip * 2 * n + iq] += w * c[p] * c[q] }
+                    for (q, iq) in idx.enumerated() { M[ip * N + iq] += w * c[p] * c[q] }
                 }
             }
             for (pi, p) in pairs.enumerated() {
                 let used = Double(keep[pi].filter { $0 }.count)
                 guard used > 0 else { continue }
                 for i in p.dk.indices where keep[pi][i] {   // each pair counts the same
-                    add([2 * p.k, 2 * p.k + 1, 2 * p.j, 2 * p.j + 1], [p.dk[i], 1, -p.f[i] * p.dj[i], -p.f[i]], 0, 1 / used)
+                    var idx = [ia(p.k), ia(p.j)], c = [p.dk[i], -p.f[i] * p.dj[i]]
+                    for (g, w) in p.wk[i] { idx.append(ig(p.k, g)); c.append(w) }
+                    for (g, w) in p.wj[i] { idx.append(ig(p.j, g)); c.append(-p.f[i] * w) }
+                    add(idx, c, 0, 1 / used)
                 }
+                // Overlapping views see much the same, so their scales shouldn't differ wildly.
+                add([ia(p.k), ia(p.j)], [1, -1], 0, 0.02)
             }
-            // The overall size can't be told: pin the middle view's scale. Pull everything
-            // gently towards the usual values, so a view that overlaps little can't run off.
             // A face is about 16 cm across, so a face in a view tells how far it really is: that
             // sets those views' scale (and the room's size). Without one, pin the middle view.
             let faces = views.contains { $0.face != nil }
             for k in 0..<n {
-                add([2 * k], [1], A0, k == c0 && !faces ? 100 : 0.01); add([2 * k + 1], [1], B0, 0.01)
-                if let f = views[k].face { add([2 * k, 2 * k + 1], [f.d, 1], 1 / f.z, 1) }
+                add([ia(k)], [1], A0, k == c0 && !faces ? 100 : 0.01)
+                for i in 0..<G { add([ig(k, i)], [1], B0, 0.005) }
+                // The offsets change smoothly across the picture.
+                for y in 0..<GY { for x in 0..<GX {
+                    if x + 1 < GX { add([ig(k, y * GX + x), ig(k, y * GX + x + 1)], [1, -1], 0, 0.03) }
+                    if y + 1 < GY { add([ig(k, y * GX + x), ig(k, (y + 1) * GX + x)], [1, -1], 0, 0.03) }
+                } }
+                if let f = views[k].face {
+                    var idx = [ia(k)], c = [f.d]
+                    for (g, w) in gridW(f.u, f.v) { idx.append(ig(k, g)); c.append(w) }
+                    add(idx, c, 1 / f.z, 1)
+                }
             }
-            // Neighbouring views see much the same, so their scales shouldn't differ wildly:
-            // this keeps the end views (one neighbour, next to the gap) from running off.
-            for k in 0..<(n - 1) {
-                add([2 * k, 2 * k + 2], [1, -1], 0, 0.02); add([2 * k + 1, 2 * k + 3], [1, -1], 0, 0.02)
+            guard let x = solve(M, r, N) else { break }
+            for k in 0..<n where x[ia(k)] > 0.05 {
+                views[k].a = Float(x[ia(k)])
+                for i in 0..<G { views[k].g[i] = Float(x[ig(k, i)]) }
             }
-            guard let x = solve(M, r, 2 * n) else { break }
-            for k in 0..<n where x[2 * k] > 0.05 { views[k].a = Float(x[2 * k]); views[k].b = Float(x[2 * k + 1]) }
             // Drop the worst matches (someone moving, reflections) and solve again.
             for (pi, p) in pairs.enumerated() {
-                let (vk, vj) = (views[p.k], views[p.j])
-                let e = p.dk.indices.map { Double(vk.a) * p.dk[$0] + Double(vk.b) - p.f[$0] * (Double(vj.a) * p.dj[$0] + Double(vj.b)) }
+                let e = p.dk.indices.map { residual(p, $0) }
                 let sd = (e.map { $0 * $0 }.reduce(0, +) / Double(max(1, e.count))).squareRoot()
                 keep[pi] = e.map { abs($0) <= 2.5 * sd }
             }
         }
+        let fit = pairs.indices.map { pi -> Double in
+            let e = pairs[pi].dk.indices.filter { keep[pi][$0] }.map { abs(residual(pairs[pi], $0)) }
+            return e.isEmpty ? 0 : e.reduce(0, +) / Double(e.count)
+        }
 
-        // Which view looked most directly at a direction (by pan).
-        let pans = views.map(\.s.pan)
-        func owner(_ az: Double) -> Int { pans.indices.min { abs(pans[$0] - az) < abs(pans[$1] - az) }! }
+        // Which view looked most directly at a direction (and has it in its picture), and the
+        // next best one, to blend with towards the join.
+        func owners(_ r: SIMD3<Double>) -> (Int, Int?) {
+            let rn = simd_normalize(r)
+            var best: (Int, Double)? = nil, second: (Int, Double)? = nil
+            for m in views.indices {
+                let d = simd_dot(rn, views[m].fwd)
+                guard d > 0.5, project(views[m], r, margin: 0.01) != nil else { continue }
+                if best == nil || d > best!.1 { second = best; best = (m, d) }
+                else if second == nil || d > second!.1 { second = (m, d) }
+            }
+            return (best?.0 ?? -1, second?.0)
+        }
         var out = RoomCloud()
+        out.blank = blank
         var plan: [(Float, Float, Int)] = []   // seen from above, wall height only: for checking
         var wallish: [Bool] = []   // per point: above the camera and not a person, so most likely wall
-        out.note = views.map { String(format: "%.0f°: %.2f/%.2f%@", $0.s.pan, $0.a, $0.b,
-                                      $0.face.map { String(format: " (face %.2f m)", $0.z) } ?? "") }.joined(separator: ", ")
+        out.note = views.map { v in
+            let o = v.g.reduce(0, +) / Float(G)
+            return String(format: "%.0f/%.0f°: %.2f/%.2f%@", v.s.pan, v.s.tilt, v.a, o, v.face.map { String(format: " (face %.2f m)", $0.z) } ?? "")
+        }.joined(separator: ", ") + String(format: "; mean mismatch %.3f", fit.reduce(0, +) / Double(max(1, fit.count)))
         for (k, v) in views.enumerated() {
-            // A view of bare wall a hand away (next to the camera) has nothing for the depth
-            // model to go on: it makes up a slope that runs off for metres. Leave it out.
-            if v.s.edges.count < 20 && v.person == nil { out.blank.append(v.s.pan); continue }
             let m = v.map, w = v.s.image.width, h = v.s.image.height
             let x0 = Int(m.rect.minX.rounded(.up)), x1 = Int(m.rect.maxX) - 1
             let y0 = Int(m.rect.minY.rounded(.up)), y1 = Int(m.rect.maxY) - 1
@@ -3033,21 +3101,21 @@ enum Depth {
             for py in (y0 + 1)..<y1 {
                 for px in (x0 + 1)..<x1 {
                     let u = (Double(px) + 0.5 - m.rect.minX) / m.rect.width, y = (Double(py) + 0.5 - m.rect.minY) / m.rect.height
-                    let az = v.s.pan + atan((u - 0.5) * 2 * T) * 180 / .pi
-                    guard owner(az) == k else { continue }
+                    let r = ray(v, u, y)
+                    let (own, next) = owners(r)
+                    guard own == k else { continue }
                     let i = py * m.w + px, d = m.d[i]
                     // Skip the smear between a near thing and what's behind it.
-                    let g = max(abs(m.d[i + 1] - m.d[i - 1]), abs(m.d[i + m.w] - m.d[i - m.w]))
-                    guard g < 0.05 else { continue }
-                    var inv = v.a * d + v.b
+                    let gr = max(abs(m.d[i + 1] - m.d[i - 1]), abs(m.d[i + m.w] - m.d[i - m.w]))
+                    guard gr < 0.05 else { continue }
+                    var inv = v.a * d + v.off(u, y)
                     // Towards the join with the next view, blend in what that view says (half
                     // and half at the join), so neighbouring views meet without a step.
-                    let r = ray(v, u, y)
-                    let j = az < v.s.pan ? k - 1 : k + 1
-                    if views.indices.contains(j), let q = project(views[j], r), let dj = views[j].map.at(q.0, q.1) {
-                        let f = r.x * sin(views[j].yaw) - r.z * cos(views[j].yaw)
-                        let invj = Float(f) * (views[j].a * dj + views[j].b)
-                        let wj = Float(min(0.5, abs(az - v.s.pan) / abs(views[j].s.pan - v.s.pan)))
+                    if let j = next, let q = project(views[j], r), let dj = views[j].map.at(q.0, q.1) {
+                        let rn = simd_normalize(r)
+                        let tk = acos(min(1, simd_dot(rn, v.fwd))), tj = acos(min(1, simd_dot(rn, views[j].fwd)))
+                        let invj = Float(simd_dot(r, views[j].fwd)) * (views[j].a * dj + views[j].off(q.0, q.1))
+                        let wj = Float(min(0.5, 0.5 * tk / max(1e-6, tj)))
                         inv = inv * (1 - wj) + invj * wj
                     }
                     guard inv > 0.12 else { continue }    // further than ~8 m: noise
@@ -3062,8 +3130,7 @@ enum Depth {
             // The straight edges, on the nearer side of what they divide.
             for e in v.s.edges {
                 let n = max(2, Int(hypot(Double(e.b.x - e.a.x) * m.rect.width, Double(e.b.y - e.a.y) * m.rect.height)))
-                let mu = Double(e.a.x + e.b.x) / 2
-                guard owner(v.s.pan + atan((mu - 0.5) * 2 * T) * 180 / .pi) == k else { continue }
+                guard owners(ray(v, Double(e.a.x + e.b.x) / 2, Double(e.a.y + e.b.y) / 2)).0 == k else { continue }
                 for t in 0...n {
                     let f = Double(t) / Double(n)
                     let u = Double(e.a.x) + Double(e.b.x - e.a.x) * f, y = Double(e.a.y) + Double(e.b.y - e.a.y) * f
@@ -3072,10 +3139,9 @@ enum Depth {
                         if let d = m.at(u + Double(dx) / m.rect.width, y + Double(dy) / m.rect.height) { best = max(best, d) }
                     } }
                     guard best >= 0 else { continue }
-                    let inv = v.a * best + v.b
+                    let inv = v.a * best + v.off(u, y)
                     guard inv > 0.12 else { continue }
-                    let p = ray(v, u, y) * Double(1 / inv)
-                    let q = p * 0.985   // just in front of the surface, so it isn't hidden in it
+                    let q = ray(v, u, y) * Double(1 / inv) * 0.985   // just in front of the surface, so it isn't hidden in it
                     out.edgeXYZ += [Float(q.x), Float(q.y), Float(q.z)]
                     out.edgeRGB += e.vertical ? [1, 0.1, 0.9] : [0.1, 0.95, 1]
                 }
@@ -3087,7 +3153,7 @@ enum Depth {
         for i in stride(from: 0, to: out.xyz.count, by: 3 * 4) where out.xyz[i + 1] > 0.12 * (out.xyz[i] * out.xyz[i] + out.xyz[i + 2] * out.xyz[i + 2]).squareRoot() {
             plan.append((out.xyz[i], out.xyz[i + 2], Int(out.view[i / 3])))
         }
-        writePlan(plan, views.map(\.s.pan), box: out.box)
+        writePlan(plan, views.count, box: out.box)
         return out
     }
 
@@ -3225,7 +3291,7 @@ enum Depth {
 
     /// The room from above (only what's above the camera, so walls rather than furniture),
     /// each view in its own colour, saved next to the scan as plan.png. For checking the shape.
-    static func writePlan(_ pts: [(Float, Float, Int)], _ pans: [Double], box: [SIMD2<Float>]) {
+    static func writePlan(_ pts: [(Float, Float, Int)], _ nViews: Int, box: [SIMD2<Float>]) {
         let S = 800
         guard !pts.isEmpty, let ctx = CGContext(data: nil, width: S, height: S, bitsPerComponent: 8, bytesPerRow: 0,
                                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -3234,7 +3300,7 @@ enum Depth {
         let rs = pts.map { ($0.0 * $0.0 + $0.1 * $0.1).squareRoot() }.sorted()
         let R = CGFloat(rs[rs.count * 97 / 100]) * 1.1, k = CGFloat(S) / (2 * R)
         for (x, z, v) in pts {
-            let c = NSColor(hue: CGFloat(v) / CGFloat(max(1, pans.count)), saturation: 0.9, brightness: 1, alpha: 0.5)
+            let c = NSColor(hue: CGFloat(v) / CGFloat(max(1, nViews)), saturation: 0.9, brightness: 1, alpha: 0.5)
             ctx.setFillColor(c.cgColor)
             ctx.fill(CGRect(x: CGFloat(S) / 2 + CGFloat(x) * k, y: CGFloat(S) / 2 + CGFloat(z) * k, width: 1.5, height: 1.5))
         }
@@ -3283,7 +3349,7 @@ enum Depth {
 
     /// The biggest face in a picture: its nearness, and how far it is ahead (metres), from a
     /// face being about 16 cm across.
-    static func face(_ img: CGImage, _ m: Map, _ T: Double) -> (d: Double, z: Double)? {
+    static func face(_ img: CGImage, _ m: Map, _ T: Double) -> (d: Double, z: Double, u: Double, v: Double)? {
         let req = VNDetectFaceRectanglesRequest()
         try? VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
         guard let f = req.results?.max(by: { $0.boundingBox.width < $1.boundingBox.width }),
@@ -3296,7 +3362,7 @@ enum Depth {
             }
         }
         guard ds.count > 5 else { return nil }
-        return (Double(ds.sorted()[ds.count / 2]), 0.16 / (b.width * 2 * T))
+        return (Double(ds.sorted()[ds.count / 2]), 0.16 / (b.width * 2 * T), b.midX, 1 - b.midY)
     }
 }
 
@@ -3455,7 +3521,7 @@ struct RoomView: View {
                 } else if room.stops.isEmpty {
                     Text("Nothing scanned yet.").foregroundStyle(.white.opacity(0.7))
                 } else {
-                    RoomMap(stops: room.stops) { pan, tilt in m.lookAt(pan: pan, tilt: tilt) }
+                    RoomMap(stops: room.stops.filter { abs($0.tilt) < 8 }) { pan, tilt in m.lookAt(pan: pan, tilt: tilt) }
                 }
             }
         }
