@@ -7,6 +7,7 @@
 
 import AppKit
 import AVFoundation
+import CoreImage
 import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
@@ -28,7 +29,10 @@ func debugLog(_ msg: String) {
 // MARK: - Server API
 
 struct Ranges: Decodable { let pan: [Double]; let tilt: [Double]; let zoom: [Double]; let roll: [Double] }
-struct Preset: Decodable { let pan: Double; let tilt: Double; let zoom: Double; let roll: Double }
+struct Preset: Decodable {
+    let pan: Double, tilt: Double, zoom: Double, roll: Double
+    let thumb: Int?   // version of the shot's picture, if it has one
+}
 struct CamState: Decodable {
     let pan: Double, tilt: Double, zoom: Double, roll: Double
     let hold: Bool
@@ -96,6 +100,8 @@ final class Model: ObservableObject {
     @Published var busy: String?
     private var busySince = 0.0
     @Published var face: CGRect?           // normalized, top-left origin
+    @Published var thumbs: [Int: NSImage] = [:]   // pictures of the saved shots
+    private var thumbVersions: [Int: Int] = [:]
     @Published var eyes: CGPoint?          // between the eyes, normalized, top-left origin
     @Published var zoomDraft: Double?      // while dragging the zoom slider
     @Published var rollDraft: Double?
@@ -200,6 +206,7 @@ final class Model: ObservableObject {
                 state = s
                 settleDrafts(s)
                 tracker.zoom = s.zoom
+                loadThumbs(s)
                 arrived()
             }
             error = nil
@@ -373,10 +380,38 @@ final class Model: ObservableObject {
         if (t > 0.8 && there) || t > 6 { busy = nil }
     }
     func preset(_ i: Int, save: Bool) {
-        if save { post("api/preset/save", ["slot": i]) }
+        if save { saveShot(i) }
         else if state?.presets[String(i)] != nil { pauseTracking(); post("api/preset/recall", ["slot": i]) }
     }
     func deletePreset(_ i: Int) { post("api/preset/delete", ["slot": i]) }
+
+    /// Save the shot, then a small picture of it (the camera turns on for a moment if it's off).
+    func saveShot(_ i: Int) {
+        Task {
+            await run("api/preset/save", ["slot": i])
+            guard state?.presets[String(i)] != nil else { return }
+            tracker.snapshot { jpeg in
+                guard let jpeg else { return }
+                Task { @MainActor in
+                    await self.run("api/preset/thumb", ["slot": i, "jpeg": jpeg.base64EncodedString()])
+                }
+            }
+        }
+    }
+
+    /// Fetch a shot's picture when it's new or changed (only then: they're cached here).
+    private func loadThumbs(_ s: CamState) {
+        for i in 1...4 {
+            let v = s.presets[String(i)]?.thumb
+            guard v != thumbVersions[i] else { continue }
+            thumbVersions[i] = v
+            guard let v else { thumbs[i] = nil; continue }
+            Task {
+                let img = (try? await API.call("shots/\(i).jpg")).flatMap { NSImage(data: $0) }
+                if thumbVersions[i] == v { thumbs[i] = img }
+            }
+        }
+    }
 
     func setTracking(_ m: TrackMode) {
         switch m {
@@ -430,6 +465,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var lastReattach = 0.0
     private var frames = 0, startedAt = 0.0
     var wantPreview = false, wantTracking = false
+    private var wantSnapshot = false
+    private var snap: ((Data?) -> Void)?, snapSkip = 0
+    private lazy var ci = CIContext(options: [.cacheIntermediates: false])
     var onProblem: ((String?) -> Void)?    // nil = video is flowing
 
     // shared with the capture queue
@@ -533,11 +571,45 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func stopIfUnused() {
         queue.async {
             if !self.wantTracking { self.glideStop(); self.face = nil; self.eyes = nil }
-            if !self.wantPreview && !self.wantTracking && self.session.isRunning {
+            if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && self.session.isRunning {
                 self.session.stopRunning()
                 debugLog("session stopped")
             }
         }
+    }
+
+    /// A small JPEG of the picture people see (the centred 16:9 crop). If the camera is off,
+    /// it's turned on for about a second and off again.
+    func snapshot(_ done: @escaping (Data?) -> Void) {
+        queue.async {
+            self.snap?(nil)
+            let running = self.session.isRunning
+            self.snap = done
+            self.snapSkip = running ? 1 : 15    // fresh start: let the exposure settle first
+            self.wantSnapshot = true
+            if !running {
+                self.start { err in if err != nil { self.queue.async { self.finishSnapshot(nil) } } }
+            }
+            self.queue.asyncAfter(deadline: .now() + 4) { if self.snap != nil { self.finishSnapshot(nil) } }
+        }
+    }
+
+    private func finishSnapshot(_ jpeg: Data?) {
+        let done = snap
+        snap = nil
+        wantSnapshot = false
+        stopIfUnused()
+        done?(jpeg)
+    }
+
+    private func jpeg(_ px: CVPixelBuffer) -> Data? {
+        let img = CIImage(cvPixelBuffer: px), e = img.extent
+        let w = min(e.width, e.height * 16 / 9), h = w * 9 / 16
+        let crop = img.cropped(to: CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h))
+        let small = crop.transformed(by: CGAffineTransform(translationX: -crop.extent.minX, y: -crop.extent.minY))
+            .applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: 320 / w, kCIInputAspectRatioKey: 1])
+        return ci.jpegRepresentation(of: small, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                     options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.7])
     }
 
     static func findPocket3() -> AVCaptureDevice? {
@@ -590,6 +662,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if frames == 1 {
             debugLog("first frame after \(String(format: "%.2f", CACurrentMediaTime() - startedAt))s")
             DispatchQueue.main.async { self.onProblem?(nil) }
+        }
+        if snap != nil, let px = CMSampleBufferGetImageBuffer(sb) {
+            if snapSkip > 0 { snapSkip -= 1 } else { finishSnapshot(jpeg(px)) }
         }
         guard wantTracking, let px = CMSampleBufferGetImageBuffer(sb) else { return }
         let now = CACurrentMediaTime()
@@ -1123,13 +1198,26 @@ struct ShotSlot: View {
 
     var body: some View {
         Button(action: { m.preset(i, save: p == nil || NSEvent.modifierFlags.contains(.option)) }) {
-            Group {
-                if p != nil { Text("\(i)").font(.system(size: 12, weight: .medium)) }
-                else { Image(systemName: "plus").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary) }
-            }
-            .frame(maxWidth: .infinity, minHeight: 30)
-            .contentShape(Rectangle())
-            .modifier(ShotBackground(filled: p != nil))
+            Color.clear
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .overlay {
+                    if p != nil, let img = m.thumbs[i] {
+                        Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+                            .overlay(alignment: .bottomLeading) {
+                                Text("\(i)").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Capsule().fill(.black.opacity(0.45)))
+                                    .padding(3)
+                            }
+                    } else if p != nil {
+                        Text("\(i)").font(.system(size: 12, weight: .medium))
+                    } else {
+                        Image(systemName: "plus").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+                .modifier(ShotBackground(filled: p != nil))
         }
         .buttonStyle(.plain)
         .help(p.map { "Go to shot \(i): pan \(Int($0.pan))°, tilt \(Int($0.tilt))°, \(String(format: "%.1f", $0.zoom))×. ⌥-click to replace it, × to delete it." }

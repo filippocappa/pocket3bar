@@ -11,8 +11,11 @@ receiving it, so a background thread re-sends the target ~6x/second while
 "hold" is on. Releasing lets the camera return to its own follow behaviour.
 """
 
+import base64
 import json
+import math
 import os
+import re
 import select
 import struct
 import subprocess
@@ -26,6 +29,7 @@ UVCCTL = os.environ.get("POCKET3_UVCCTL", os.path.join(HERE, "uvcctl"))   # test
 DATA_DIR = os.environ.get("POCKET3_DATA",
                           os.path.expanduser("~/Library/Application Support/Pocket3Bar"))
 PRESETS_FILE = os.path.join(DATA_DIR, "presets.json")
+SHOTS_DIR = os.path.join(DATA_DIR, "shots")   # a small picture of each saved shot
 PORT = int(os.environ.get("PORT", "8765"))
 
 CT, XU = 1, 6                    # camera terminal / extension unit entity ids
@@ -37,7 +41,8 @@ DRIFT_LIMIT = 60      # deg: farther than this from the target, after DRIFT_GRAC
 DRIFT_GRACE = 3.0     # s: ...means the camera was turned by hand; stop holding
 GLIDE_TIMEOUT = 0.5   # s: a glide speed lapses (eases to a stop) if the page stops renewing it
 GLIDE_EASE = 0.25
-LENS_SETTLE = 2.0     # s: the camera reports the old zoom/roll for up to ~1 s after a change     # s: time constant for easing between speeds
+LENS_SETTLE = 2.0     # s: the camera reports the old zoom/roll for up to ~1 s after a change
+MOVE_MIN, MOVE_MAX = 0.6, 3.0   # s: a move to a saved shot takes longer the further it goes
 
 # What Pocket3Bar was tested against. None of the camera's webcam behaviour is documented
 # by DJI, so if a firmware update changes the USB release number or the control ranges,
@@ -143,6 +148,8 @@ class Gimbal:
         self.cmd_vel = (0.0, 0.0)   # deg/s requested by the page
         self.vel = (0.0, 0.0)       # deg/s actually applied (eased)
         self.vel_time = 0.0         # when the page last sent a speed
+        # Travel (saved shots): pan, tilt, zoom and horizon ease together along a path.
+        self.path = None
         threading.Thread(target=self._loop, daemon=True).start()
 
     def ensure(self):
@@ -164,6 +171,7 @@ class Gimbal:
         tilt = clamp(tilt, *self.ranges["tilt"])
         self.target, self.target_time = (pan, tilt), time.time()
         self.cmd_vel = self.vel = (0.0, 0.0)   # a direct move cancels any glide
+        self.path = None
         self.hold = True
         self._send(pan, tilt)
         return self.target
@@ -184,13 +192,58 @@ class Gimbal:
             p, t = self.position()
             self.target, self.target_time = (p, t), time.time()
             self.hold = True
+        self.path = None
         self.cmd_vel = (vpan, vtilt)
         self.vel_time = time.time()
 
     def release(self):
         self.hold = False
         self.target = None
+        self.path = None
         self.cmd_vel = self.vel = (0.0, 0.0)
+
+    def travel(self, pan, tilt, zoom, roll):
+        """Ease to a saved shot: slow to start, quicker in the middle, slow to arrive,
+        with zoom and horizon changing along the way instead of jumping."""
+        self.ensure()
+        r = self.ranges
+        end = {"pan": clamp(pan, *r["pan"]), "tilt": clamp(tilt, *r["tilt"]),
+               "zoom": clamp(zoom, *r["zoom"]), "roll": clamp(int(roll), *r["roll"])}
+        p0, t0 = self.target or self.position()
+        start = {"pan": p0, "tilt": t0, "zoom": zoom_now(), "roll": roll_now()}
+        dur = clamp(MOVE_MIN + math.hypot(end["pan"] - p0, end["tilt"] - t0) / 70
+                    + abs(end["zoom"] - start["zoom"]) * 0.3, MOVE_MIN, MOVE_MAX)
+        self.cmd_vel = self.vel = (0.0, 0.0)
+        self.target, self.target_time = (p0, t0), time.time()
+        self.hold = True
+        self.path = {"from": start, "to": end, "t0": time.time(), "dur": dur, "zoom": None, "roll": None}
+        return end
+
+    def lens_moved(self, key):
+        """Zoom or horizon was set by hand mid-move: leave that one alone from now on."""
+        path = self.path
+        if path:
+            path["to"].pop(key, None)
+
+    def _follow(self, path, now):
+        k = min(1.0, (now - path["t0"]) / path["dur"])
+        e = (1 - math.cos(math.pi * k)) / 2
+        at = {key: path["from"][key] + (v - path["from"][key]) * e for key, v in list(path["to"].items())}
+        if self.path is not path:   # cancelled meanwhile by a direct move
+            return
+        self.target, self.target_time = (at["pan"], at["tilt"]), now
+        if "zoom" in at:
+            z = round(at["zoom"], 2)
+            if path["zoom"] is None or abs(z - path["zoom"]) >= 0.02 or (k >= 1 and z != path["zoom"]):
+                set_zoom(z)
+                path["zoom"] = z
+        if "roll" in at:
+            rl = round(at["roll"])
+            if rl != path["roll"]:
+                set_roll(rl)
+                path["roll"] = rl
+        if k >= 1:
+            self.path = None
 
     def _loop(self):
         last_check = 0.0
@@ -208,6 +261,10 @@ class Gimbal:
                         if abs(self.position()[0] - self.target[0]) > DRIFT_LIMIT:
                             self.release()
                             continue
+                    path = self.path
+                    if path:
+                        self._follow(path, now)
+                        gliding = True
                     cmd = self.cmd_vel if now - self.vel_time < GLIDE_TIMEOUT else (0.0, 0.0)
                     a = min(1.0, dt / GLIDE_EASE)          # ease speed changes in and out
                     v = tuple(o + (c - o) * a for o, c in zip(self.vel, cmd))
@@ -263,21 +320,54 @@ def lens(key, actual, tol):
     return actual
 
 
+def zoom_now():
+    return lens("zoom", struct.unpack("<H", get("81", ZOOM, 2))[0] / 100, 0.015)
+
+
+def roll_now():
+    return lens("roll", struct.unpack("<h", get("81", ROLL, 2))[0], 0)
+
+
+def thumb_file(slot):
+    return os.path.join(SHOTS_DIR, f"{int(slot)}.jpg")
+
+
+def drop_thumb(slot):
+    try:
+        os.remove(thumb_file(slot))
+    except OSError:
+        pass
+
+
+def presets_with_thumbs():
+    """Saved shots, each with a `thumb` version (file time) when it has a picture."""
+    p = load_presets()
+    for k, v in p.items():
+        try:
+            v["thumb"] = int(os.path.getmtime(thumb_file(k)) * 1000)
+        except (OSError, ValueError):
+            pass
+    return p
+
+
 def state():
     gimbal.ensure()
     pan, tilt = gimbal.position()
+    path = gimbal.path   # while travelling to a shot, report where it's going
+    target = (path["to"]["pan"], path["to"]["tilt"]) if path else gimbal.target
     return {
         "connected": True,
         "pan": round(pan, 1), "tilt": round(tilt, 1),
-        "zoom": lens("zoom", struct.unpack("<H", get("81", ZOOM, 2))[0] / 100, 0.015),
-        "roll": lens("roll", struct.unpack("<h", get("81", ROLL, 2))[0], 0),
+        "zoom": zoom_now(),
+        "roll": roll_now(),
         "hold": gimbal.hold,
         "facing": "selfie" if pan > 90 else "front",
-        "target": [round(x, 2) for x in gimbal.target] if gimbal.target else None,
+        "target": [round(x, 2) for x in target] if target else None,
+        "moving": path is not None,
         "ranges": gimbal.ranges,
         "firmware": gimbal.firmware,
         "warning": gimbal.warning,
-        "presets": load_presets(),
+        "presets": presets_with_thumbs(),
     }
 
 
@@ -313,10 +403,12 @@ def handle(path, body):
     elif path == "/api/zoom":
         gimbal.ensure()
         z = clamp(float(body["zoom"]), *gimbal.ranges["zoom"])
+        gimbal.lens_moved("zoom")
         set_zoom(z)
     elif path == "/api/roll":
         gimbal.ensure()
         r = clamp(int(body["roll"]), *gimbal.ranges["roll"])
+        gimbal.lens_moved("roll")
         set_roll(r)
     elif path == "/api/preset/save":
         p = load_presets()
@@ -325,17 +417,30 @@ def handle(path, body):
                                 "tilt": s["target"][1] if s["target"] else s["tilt"],
                                 "zoom": s["zoom"], "roll": s["roll"]}
         save_presets(p)
+        drop_thumb(body["slot"])   # the old picture shows the old shot; the app sends a new one
+    elif path == "/api/preset/thumb":
+        # A small JPEG of the shot, taken by the app or the panel just after saving it.
+        slot = int(body["slot"])
+        jpeg = base64.b64decode(body["jpeg"], validate=True)
+        if str(slot) not in load_presets():
+            raise CameraError("empty preset")
+        if not jpeg.startswith(b"\xff\xd8") or len(jpeg) > 48000:
+            raise ValueError("not a small JPEG")
+        os.makedirs(SHOTS_DIR, exist_ok=True)
+        tmp = thumb_file(slot) + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(jpeg)
+        os.replace(tmp, thumb_file(slot))
     elif path == "/api/preset/delete":
         p = load_presets()
         p.pop(str(body["slot"]), None)
         save_presets(p)
+        drop_thumb(body["slot"])
     elif path == "/api/preset/recall":
         p = load_presets().get(str(body["slot"]))
         if not p:
             raise CameraError("empty preset")
-        set_zoom(p["zoom"])
-        set_roll(int(p["roll"]))
-        gimbal.goto(p["pan"], p["tilt"])
+        gimbal.travel(p["pan"], p["tilt"], p["zoom"], p["roll"])
     else:
         raise KeyError(path)
     return state()
@@ -377,6 +482,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/", "/index.html"):
             with open(os.path.join(HERE, "panel.html"), "rb") as f:
                 return self._send(200, f.read(), "text/html; charset=utf-8")
+        m = re.fullmatch(r"/shots/(\d)\.jpg(\?v=\d+)?", self.path)
+        if m:
+            try:
+                with open(thumb_file(m.group(1)), "rb") as f:
+                    return self._send(200, f.read(), "image/jpeg")
+            except OSError:
+                return self._send(404, {"error": "no picture"})
         if self.path != "/api/state":   # everything that moves the camera is POST-only
             return self._send(405, {"error": "use POST"})
         self._api({})

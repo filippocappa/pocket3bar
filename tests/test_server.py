@@ -5,6 +5,7 @@
 The server talks to tests/fake_uvcctl.py instead of the real helper. The uvcctl tests
 compile server/uvcctl.c with clang and are skipped where clang isn't available.
 """
+import base64
 import http.client
 import json
 import os
@@ -40,12 +41,21 @@ class CameraTest(unittest.TestCase):
         server.lens_cmd.clear()
         if os.path.exists(server.PRESETS_FILE):
             os.remove(server.PRESETS_FILE)
+        shutil.rmtree(server.SHOTS_DIR, ignore_errors=True)
 
     def tearDown(self):
         server.gimbal.release()
 
     def pantilt(self):
         return server.gimbal.position()
+
+    def arrive(self):
+        """Wait for a move to a saved shot to finish; returns the state there."""
+        deadline = time.time() + server.MOVE_MAX + 1
+        while server.gimbal.path and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertIsNone(server.gimbal.path)
+        return server.handle("/api/state", {})
 
 
 class GimbalTest(CameraTest):
@@ -116,14 +126,16 @@ class LensAndPresetTest(CameraTest):
         server.handle("/api/preset/save", {"slot": 1})
         server.handle("/api/goto", {"pan": -20, "tilt": 0})
         server.handle("/api/zoom", {"zoom": 1})
-        s = server.handle("/api/preset/recall", {"slot": 1})
+        server.handle("/api/preset/recall", {"slot": 1})
+        s = self.arrive()
         self.assertEqual((s["pan"], s["tilt"], s["zoom"]), (12, -8, 2.0))
 
     def test_preset_on_the_other_side_is_reached(self):
         server.handle("/api/goto", {"pan": 170, "tilt": 0})   # selfie
         server.handle("/api/preset/save", {"slot": 2})
         server.handle("/api/goto", {"pan": 0, "tilt": 0})     # front
-        self.assertEqual(server.handle("/api/preset/recall", {"slot": 2})["pan"], 170)
+        server.handle("/api/preset/recall", {"slot": 2})
+        self.assertEqual(self.arrive()["pan"], 170)
 
     def test_zoom_and_roll_report_the_new_value_while_the_camera_catches_up(self):
         server.handle("/api/zoom", {"zoom": 2.5})
@@ -152,6 +164,65 @@ class LensAndPresetTest(CameraTest):
         with self.assertRaisesRegex(server.CameraError, "empty preset"):
             server.handle("/api/preset/recall", {"slot": 1})
         server.handle("/api/preset/delete", {"slot": 4})   # deleting an empty slot is harmless
+
+    def test_going_to_a_shot_eases_there_along_the_way(self):
+        server.handle("/api/goto", {"pan": 60, "tilt": -20})
+        server.handle("/api/zoom", {"zoom": 3})
+        server.handle("/api/roll", {"roll": 8})
+        server.handle("/api/preset/save", {"slot": 1})
+        server.handle("/api/goto", {"pan": 0, "tilt": 0})
+        server.handle("/api/zoom", {"zoom": 1})
+        server.handle("/api/roll", {"roll": 0})
+        s = server.handle("/api/preset/recall", {"slot": 1})
+        self.assertTrue(s["moving"])
+        self.assertEqual(s["target"], [60, -20])        # reports where it's going
+        pans, zooms = [], []
+        while server.gimbal.path:
+            pans.append(self.pantilt()[0])
+            zooms.append(server.zoom_now())
+            time.sleep(0.05)
+        self.assertTrue(any(5 < p < 55 for p in pans))  # passed through in-between angles...
+        self.assertTrue(any(1.1 < z < 2.9 for z in zooms))   # ...and zooms
+        self.assertEqual(pans, sorted(pans))            # without going back and forth
+        s = server.handle("/api/state", {})
+        self.assertEqual((s["pan"], s["tilt"], s["zoom"], s["roll"], s["moving"]), (60, -20, 3.0, 8, False))
+
+    def test_a_direct_move_or_the_zoom_slider_takes_over_from_a_move(self):
+        server.handle("/api/goto", {"pan": 90, "tilt": 0})
+        server.handle("/api/zoom", {"zoom": 4})
+        server.handle("/api/preset/save", {"slot": 1})
+        server.handle("/api/goto", {"pan": 0, "tilt": 0})
+        server.handle("/api/zoom", {"zoom": 1})
+        server.handle("/api/preset/recall", {"slot": 1})
+        time.sleep(0.2)
+        server.handle("/api/zoom", {"zoom": 1.5})        # zoom by hand: the move leaves zoom alone
+        self.arrive()
+        self.assertEqual(server.zoom_now(), 1.5)
+        self.assertEqual(self.pantilt()[0], 90)
+        server.handle("/api/goto", {"pan": 0, "tilt": 0})
+        server.handle("/api/preset/recall", {"slot": 1})
+        time.sleep(0.2)
+        server.handle("/api/goto", {"pan": -30, "tilt": 5})   # joystick or Level: stop the move
+        self.assertIsNone(server.gimbal.path)
+        time.sleep(0.3)
+        self.assertEqual(self.pantilt(), (-30, 5))
+
+    def test_shot_pictures_are_kept_replaced_and_deleted_with_the_shot(self):
+        jpeg = base64.b64encode(b"\xff\xd8 picture").decode()
+        with self.assertRaisesRegex(server.CameraError, "empty preset"):
+            server.handle("/api/preset/thumb", {"slot": 1, "jpeg": jpeg})
+        server.handle("/api/preset/save", {"slot": 1})
+        s = server.handle("/api/preset/thumb", {"slot": 1, "jpeg": jpeg})
+        self.assertIn("thumb", s["presets"]["1"])
+        with open(server.thumb_file(1), "rb") as f:
+            self.assertEqual(f.read(), b"\xff\xd8 picture")
+        with self.assertRaises(ValueError):           # only small JPEGs
+            server.handle("/api/preset/thumb", {"slot": 1, "jpeg": base64.b64encode(b"<svg>").decode()})
+        s = server.handle("/api/preset/save", {"slot": 1})   # replaced: the old picture goes
+        self.assertNotIn("thumb", s["presets"]["1"])
+        server.handle("/api/preset/thumb", {"slot": 1, "jpeg": jpeg})
+        server.handle("/api/preset/delete", {"slot": 1})
+        self.assertFalse(os.path.exists(server.thumb_file(1)))
 
     def test_empty_preset(self):
         with self.assertRaisesRegex(server.CameraError, "empty preset"):
@@ -229,6 +300,13 @@ class HTTPTest(CameraTest):
         self.assertEqual(self.request("GET", "/api/state"), 200)
         self.assertEqual(self.post("/api/level"), 200)
         self.assertEqual(self.post("/api/level", Origin=f"http://localhost:{server.PORT}"), 200)
+
+    def test_shot_pictures_are_served(self):
+        self.assertEqual(self.request("GET", "/shots/1.jpg"), 404)
+        server.handle("/api/preset/save", {"slot": 1})
+        server.handle("/api/preset/thumb", {"slot": 1, "jpeg": base64.b64encode(b"\xff\xd8").decode()})
+        self.assertEqual(self.request("GET", "/shots/1.jpg?v=123"), 200)
+        self.assertEqual(self.request("GET", "/shots/../presets.json"), 405)
 
     def test_get_cannot_move_the_camera(self):
         self.assertEqual(self.request("GET", "/api/level"), 405)
