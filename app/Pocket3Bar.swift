@@ -104,11 +104,13 @@ final class Model: ObservableObject {
         didSet { UserDefaults.standard.set(previewOn, forKey: "previewOn"); updateCamera() }
     }
 
-    var popoverOpen = false { didSet { updateCamera() } }
+    var popoverOpen = false { didSet { if !popoverOpen { showSettings = false }; updateCamera() } }
+    /// The menu shows its settings page in place of the controls.
+    @Published var showSettings = false { didSet { updateCamera() } }
 
     /// Run the camera while the preview is visible or tracking is on.
     func updateCamera() {
-        tracker.wantPreview = popoverOpen && previewOn
+        tracker.wantPreview = popoverOpen && previewOn && !showSettings
         tracker.wantTracking = trackMode != .off
         if tracker.wantPreview || tracker.wantTracking {
             tracker.start { [weak self] err in
@@ -758,9 +760,21 @@ struct ActionTile: View {
 
 struct PanelView: View {
     @ObservedObject var m: Model
-    var openSettings: () -> Void = {}
 
     var body: some View {
+        Group {
+            if m.showSettings {
+                SettingsPage(m: m).transition(.move(edge: .trailing).combined(with: .opacity))
+            } else {
+                controlsPage.transition(.move(edge: .leading).combined(with: .opacity))
+            }
+        }
+        .padding(12)
+        .frame(width: 320)
+        .clipped()
+    }
+
+    var controlsPage: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
             if let s = m.state {
@@ -784,8 +798,6 @@ struct PanelView: View {
             Divider().padding(.horizontal, 4)
             footer
         }
-        .padding(12)
-        .frame(width: 320)
     }
 
     var connected: Bool { m.state != nil && m.error == nil }
@@ -891,7 +903,7 @@ struct PanelView: View {
         HStack(spacing: 12) {
             Joystick(m: m)
             VStack(alignment: .leading, spacing: 12) {
-                slider("Zoom", value: String(format: "%.1f×", m.zoomDraft ?? s.zoom), reset: "Back to 1×",
+                slider("Zoom", value: String(format: "%.1f×", m.zoomDraft ?? s.zoom), reset: "Click to go back to 1×",
                        onReset: { m.post("api/zoom", ["zoom": 1]) }) {
                     Slider(value: Binding(get: { m.zoomDraft ?? s.zoom },
                                           set: { let z = ($0 * 10).rounded() / 10
@@ -899,11 +911,16 @@ struct PanelView: View {
                            in: s.ranges.zoom[0]...max(s.ranges.zoom[1], s.ranges.zoom[0] + 0.1),
                            onEditingChanged: { if !$0 { m.zoomDraft = nil } })
                 }
-                slider("Tilt horizon", value: "\(Int(m.rollDraft ?? s.roll))°", reset: "Back to flat",
+                slider("Tilt horizon", value: "\(Int(m.rollDraft ?? s.roll))°", reset: "Click to level the horizon",
                        onReset: { m.post("api/roll", ["roll": 0]) }) {
                     Slider(value: Binding(get: { m.rollDraft ?? s.roll },
-                                          set: { let r = $0.rounded()
-                                                  if r != m.rollDraft { m.rollDraft = r; m.post("api/roll", ["roll": Int(r)]) } }),
+                                          set: { var r = $0.rounded()
+                                                  if abs(r) <= 3 { r = 0 }   // snaps to level
+                                                  let was = m.rollDraft ?? s.roll
+                                                  if r != was {
+                                                      if r == 0 { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+                                                      m.rollDraft = r; m.post("api/roll", ["roll": Int(r)])
+                                                  } }),
                            in: s.ranges.roll[0]...max(s.ranges.roll[1], s.ranges.roll[0] + 1),
                            onEditingChanged: { if !$0 { m.rollDraft = nil } })
                 }
@@ -917,13 +934,16 @@ struct PanelView: View {
     func slider<S: View>(_ title: String, value: String, reset: String, onReset: @escaping () -> Void,
                          @ViewBuilder _ control: () -> S) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(title).font(.system(size: 11, weight: .semibold))
-                Spacer()
-                Button(value, action: onReset).buttonStyle(.plain)
-                    .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
-                    .help(reset)
+            Button(action: onReset) {
+                HStack {
+                    Text(title).font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Text(value).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help(reset)
             control().controlSize(.small)
         }
     }
@@ -957,8 +977,7 @@ struct PanelView: View {
 
     var footer: some View {
         VStack(spacing: 0) {
-            MenuRow(title: "Open Web Panel…", shortcut: "") { NSWorkspace.shared.open(BASE) }
-            MenuRow(title: "Settings…", shortcut: "⌘,", action: openSettings)
+            MenuRow(title: "Settings", shortcut: "⌘,") { withAnimation(.easeInOut(duration: 0.2)) { m.showSettings = true } }
                 .keyboardShortcut(",", modifiers: .command)
             MenuRow(title: "Quit Pocket3Bar", shortcut: "⌘Q") { NSApp.terminate(nil) }
                 .keyboardShortcut("q", modifiers: .command)
@@ -1028,49 +1047,88 @@ struct ShotBackground: ViewModifier {
     }
 }
 
-/// A settings slider with its two ends named, the same width in every row.
-struct RangeSlider: View {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    let low: String, high: String
+/// The settings page inside the menu: Back returns to the controls.
+struct SettingsPage: View {
+    @ObservedObject var m: Model
+
     var body: some View {
-        HStack(spacing: 8) {
-            Text(low).font(.caption).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
-            Slider(value: Binding(get: { value }, set: { value = $0.rounded() }), in: range).frame(width: 170)
-            Text(high).font(.caption).foregroundStyle(.secondary).frame(width: 36, alignment: .leading)
+        VStack(alignment: .leading, spacing: 12) {
+            Button(action: back) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
+                    Text("Settings").font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                }
+                .frame(height: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .padding(.horizontal, 4)
+
+            card {
+                ends("Joystick speed", $m.speed, 1...10, "Slow", "Fast",
+                     "How fast the camera turns with the knob pushed all the way out.")
+            }
+            card {
+                ends("Follow me pace", $m.pace, 1...5, "Gentle", "Quick",
+                     "How fast the camera catches up when you move. Gentle is calmer; Quick keeps up with fast moves but can look jumpy.")
+            }
+            card {
+                VStack(spacing: 10) {
+                    toggle("Live preview in the menu", $m.previewOn)
+                    Divider()
+                    toggle("Open when a meeting starts", $m.autoOpen)
+                    Divider()
+                    toggle("Open at login", Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) }))
+                }
+            }
+            card {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Web panel").font(.system(size: 12, weight: .semibold))
+                        Text("The same controls in a browser tab, with keyboard shortcuts.")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Button("Open") { NSWorkspace.shared.open(BASE) }.controlSize(.small)
+                }
+            }
+            Divider().padding(.horizontal, 4)
+            MenuRow(title: "Quit Pocket3Bar", shortcut: "⌘Q") { NSApp.terminate(nil) }
+                .keyboardShortcut("q", modifiers: .command)
+                .padding(.horizontal, -6).padding(.bottom, -4)
         }
     }
-}
 
-struct SettingsView: View {
-    @ObservedObject var m: Model
-    var body: some View {
-        Form {
-            Section {
-                LabeledContent("Joystick speed") {
-                    RangeSlider(value: $m.speed, range: 1...10, low: "Slow", high: "Fast")
-                }
-            } header: { Text("Pointing the camera") } footer: {
-                Text("How fast the camera turns with the joystick pushed all the way out.")
-                    .foregroundStyle(.secondary)
+    func back() { withAnimation(.easeInOut(duration: 0.2)) { m.showSettings = false } }
+
+    func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        content().padding(12).frame(maxWidth: .infinity, alignment: .leading).tile()
+    }
+
+    func ends(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>,
+              _ low: String, _ high: String, _ note: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 12, weight: .semibold))
+            HStack(spacing: 8) {
+                Text(low).font(.system(size: 10)).foregroundStyle(.secondary)
+                Slider(value: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = $0.rounded() }), in: range)
+                    .controlSize(.small)
+                Text(high).font(.system(size: 10)).foregroundStyle(.secondary)
             }
-            Section {
-                LabeledContent("Pace") {
-                    RangeSlider(value: $m.pace, range: 1...5, low: "Gentle", high: "Quick")
-                }
-            } header: { Text("Follow me") } footer: {
-                Text("How fast the camera catches up when you move. Gentle is calmer and smoother; Quick keeps up with fast movement but can look jumpy.")
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                Toggle("Show the live preview in the menu", isOn: $m.previewOn)
-                Toggle("Open the menu when a meeting starts", isOn: $m.autoOpen)
-                Toggle("Open at login", isOn: Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) }))
-            } header: { Text("General") }
+            Text(note).font(.system(size: 10)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .formStyle(.grouped)
-        .frame(width: 440)
-        .fixedSize()
+    }
+
+    func toggle(_ title: String, _ on: Binding<Bool>) -> some View {
+        HStack {
+            Text(title).font(.system(size: 12))
+            Spacer()
+            Toggle("", isOn: on).labelsHidden().toggleStyle(.switch).controlSize(.mini)
+        }
     }
 }
 
@@ -1150,14 +1208,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
         item.button?.action = #selector(toggle)
-        hosting = SizingHostingView(rootView: PanelView(m: model, openSettings: { [weak self] in self?.openSettings() }))
+        hosting = SizingHostingView(rootView: PanelView(m: model))
         hosting.onResize = { [weak self] in
             guard let self, let panel = self.panel, panel.isVisible else { return }   // nil while it's built
             DispatchQueue.main.async { self.place() }
         }
         panel = MenuPanel(content: hosting)
         panel.delegate = self
-        panel.onCancel = { [weak self] in self?.hide() }
+        panel.onCancel = { [weak self] in   // Esc: back from settings, else close
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                if self.model.showSettings { withAnimation(.easeInOut(duration: 0.2)) { self.model.showSettings = false } }
+                else { self.hide() }
+            }
+        }
         updateIcon()
         // When the camera turns on, macOS adds its green indicator to the menu bar and the
         // icons shift; keep the open menu under ours.
@@ -1228,23 +1292,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if (n.object as? NSWindow) === panel { hide() }
     }
 
-    var settings: NSWindow?
     func openSettings() {
-        hide()
-        if settings == nil {
-            let host = NSHostingController(rootView: SettingsView(m: model))
-            let w = NSWindow(contentViewController: host)
-            w.title = "Pocket3Bar Settings"
-            w.styleMask = [.titled, .closable]
-            w.isReleasedWhenClosed = false
-            // Size it before centring: it would otherwise grow up from the centre to the top
-            // of the screen once SwiftUI lays it out.
-            w.setContentSize(host.view.fittingSize)
-            w.center()
-            settings = w
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        settings?.makeKeyAndOrderFront(nil)
+        show()
+        MainActor.assumeIsolated { model.showSettings = true }
     }
 
     @objc func handleURL(_ e: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {

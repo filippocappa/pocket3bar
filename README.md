@@ -14,13 +14,13 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 | --- | --- |
 | **Framing** | Three modes: **Follow me** (face tracking), **Hold shot** (stays where you point it) and **Free** (the camera moves on its own) |
 | **Gimbal** | DJI-style joystick (drag the knob; further out turns faster), **Level** (straight ahead, horizon flat), and turning between front and selfie |
-| **Lens** | Zoom 1–4× and **Tilt horizon** (roll) |
+| **Lens** | Zoom 1–4× and **Tilt horizon** (roll; snaps to level). Click a slider's name to reset it |
 | **Saved shots** | Four slots: click an empty one to save the current shot, click a saved one to go back to it, ⌥-click to replace it |
 | **Face tracking** | Follows the point between your eyes and glides there smoothly; keeps running with the menu closed |
-| **Settings** | Joystick speed, tracking pace, live preview, open at login, open when a meeting starts (Settings… at the bottom of the menu) |
+| **Settings** | Joystick speed, tracking pace, live preview, open at login, open when a meeting starts, web panel (Settings at the bottom of the menu) |
 | **Live preview** | 16:9 preview with the face box and eye line |
 | **Meeting auto-open** | When Zoom, Meet, FaceTime or any other app turns the camera on, the menu pops open |
-| **Web panel** | The same controls in a browser at `http://localhost:8765` |
+| **Web panel** | The same controls in a browser at `http://localhost:8765` (Settings › Web panel) |
 
 ## Requirements
 
