@@ -13,6 +13,7 @@ receiving it, so a background thread re-sends the target ~6x/second while
 
 import json
 import os
+import select
 import struct
 import subprocess
 import threading
@@ -44,12 +45,38 @@ class CameraError(Exception):
     pass
 
 
+_helper = None   # a long-running `uvcctl serve`: one request per line, one reply per line
+
+
+def _stop_helper():
+    global _helper
+    if _helper:
+        _helper.kill()
+        _helper.wait()
+        _helper = None
+
+
 def _run(*args):
+    """Send one request to the uvcctl helper. Tracking sends ~25 a second, so the helper
+    stays running instead of starting a process (and finding the camera) for each one."""
+    global _helper
     with _lock:
-        r = subprocess.run([UVCCTL, *map(str, args)], capture_output=True, text=True, timeout=3)
-    out = r.stdout.strip()
-    if r.returncode != 0 or out.startswith("ERR"):
-        raise CameraError(out or r.stderr.strip() or "camera not responding")
+        if _helper is None or _helper.poll() is not None:
+            _helper = subprocess.Popen([UVCCTL, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       text=True, bufsize=1)
+        try:
+            _helper.stdin.write(" ".join(map(str, args)) + "\n")
+            _helper.stdin.flush()
+            if not select.select([_helper.stdout], [], [], 3)[0]:
+                raise TimeoutError
+            out = _helper.stdout.readline().strip()
+            if not out and _helper.poll() is not None:
+                raise BrokenPipeError
+        except (OSError, TimeoutError):
+            _stop_helper()   # hung or died: start a fresh one next time
+            raise CameraError("camera not responding")
+    if out.startswith("ERR"):
+        raise CameraError(out[4:] or "camera not responding")
     return bytes.fromhex(out)
 
 
