@@ -326,8 +326,14 @@ def set_zoom(z):
 
 
 def set_roll(r):
+    # With nothing holding it, a horizon change makes the Pocket 3 swing back to its own
+    # front (seen on firmware 0504: released at pan 180, roll -1 -> -2 turned it to 0).
+    # Pointing it where it already is, straight after, keeps it there.
+    at = gimbal.position() if gimbal.target is None else None
     set_ctrl(ROLL, struct.pack("<h", int(r)))
     lens_cmd["roll"] = (int(r), time.time())
+    if at:
+        gimbal._send(*at)
 
 
 def lens(key, actual, tol):
