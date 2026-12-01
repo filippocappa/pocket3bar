@@ -53,6 +53,11 @@ def _stop_helper():
     if _helper:
         _helper.kill()
         _helper.wait()
+        for pipe in (_helper.stdin, _helper.stdout):
+            try:
+                pipe.close()
+            except OSError:   # the write side may still hold unflushed bytes for a dead helper
+                pass
         _helper = None
 
 
@@ -62,6 +67,7 @@ def _run(*args):
     global _helper
     with _lock:
         if _helper is None or _helper.poll() is not None:
+            _stop_helper()
             _helper = subprocess.Popen([UVCCTL, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        text=True, bufsize=1)
         try:
