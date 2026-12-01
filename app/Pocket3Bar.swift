@@ -112,6 +112,7 @@ final class Model: ObservableObject {
     @Published var thumbs: [Int: NSImage] = [:]   // pictures of the saved shots
     private var thumbVersions: [Int: Int] = [:]
     @Published var eyes: CGPoint?          // between the eyes, normalized, top-left origin
+    var bodyTop: CGPoint?                  // top of an upper body when no face is seen (same space)
     @Published var zoomDraft: Double?      // while dragging the zoom slider
     @Published var rollDraft: Double?
     /// Tilt horizon snaps to 0 only on the way back: these remember where the drag was.
@@ -618,10 +619,10 @@ final class Model: ObservableObject {
             locateTimer = t
         } else {
             locateTimer?.invalidate(); locateTimer = nil
-            room.aim = nil; room.person = nil; room.personNote = nil
+            room.aim = nil; room.person = nil; room.personNote = nil; room.personLost = false
         }
     }
-    private var locateLog = 0.0
+    private var locateLog = 0.0, lastDist: Float?, lastPersonAt = 0.0
     private func locateTick() async {
         guard let c = room.cloud, !room.scanning else { room.aim = nil; room.person = nil; return }
         await run(nil)   // where the gimbal is now
@@ -629,23 +630,39 @@ final class Model: ObservableObject {
         let T = Lens.picture(portrait: tracker.portraitVideo).x, sign = tracker.panDirection
         let ahead = c.direction(pan: s.pan, tilt: s.tilt, zoom: s.zoom, half: T)
         room.aim = ahead * c.reach(ahead)
-        guard let f = face, f.width > 0.01 else { room.person = nil; room.personNote = nil; return }
-        let d = c.direction(pan: s.pan, tilt: s.tilt, zoom: s.zoom, half: T, u: f.midX, v: f.midY, sign: sign)
+        let now = CACurrentMediaTime()
+        let f = face.flatMap { $0.width > 0.01 ? $0 : nil }
+        // Face turned away: the top of their upper body, a head's half-height lower, at the
+        // distance their face was last.
+        let spot = f.map { CGPoint(x: $0.midX, y: $0.midY) } ?? bodyTop.map { CGPoint(x: $0.x, y: $0.y + 0.05) }
+        guard let u = spot else {
+            // Out of sight: keep the last spot, faded.
+            if room.person == nil { room.personNote = nil; return }
+            room.personLost = true
+            let ago = Int(now - lastPersonAt)
+            room.personNote = ago < 60 ? "Out of sight: last seen here \(ago) s ago." : "Out of sight: last seen here \(ago / 60) min ago."
+            return
+        }
+        let d = c.direction(pan: s.pan, tilt: s.tilt, zoom: s.zoom, half: T, u: u.x, v: u.y, sign: sign)
         // The face's width as an angle (its tangent): 2T across the picture at 1×.
-        let dist = Float(0.15 / (f.width * 2 * T / max(1, s.zoom)))
+        let dist = f.map { Float(0.15 / ($0.width * 2 * T / max(1, s.zoom))) } ?? lastDist ?? 1.2
+        if f != nil { lastDist = dist }
+        lastPersonAt = now
+        room.personLost = false
         let r = min(dist, c.reach(d) - 0.15)
         let p = d * r
         // Gently: a face box breathes a little from look to look.
         room.person = room.person.map { $0 + (p - $0) * 0.5 } ?? p
         let floorY = c.bottom < 0 ? c.bottom : -1.2
         let high = (room.person!.y - floorY)
-        room.personNote = String(format: "You: about %.1f m from the camera, your face %.1f m above the floor%@.",
+        room.personNote = String(format: "You%@: about %.1f m from the camera, your face %.1f m above the floor%@.",
+                                 f == nil ? " (face turned away, from your body)" : "",
                                  simd_length(room.person!), high, high > 1.45 ? " (standing)" : high > 0.9 ? " (sitting)" : "")
-        let now = CACurrentMediaTime()
         if now - locateLog > 5 {
             locateLog = now
-            debugLog(String(format: "room 3D: you at (%.2f, %.2f, %.2f), %.2f m away (face %.3f wide, wall at %.2f m), camera at pan %.0f° tilt %.0f°",
-                            p.x, p.y, p.z, r, f.width, c.reach(d), s.pan, s.tilt))
+            debugLog(String(format: "room 3D: you at (%.2f, %.2f, %.2f), %.2f m away (%@, wall at %.2f m), camera at pan %.0f° tilt %.0f°",
+                            p.x, p.y, p.z, r, f.map { String(format: "face %.3f wide", $0.width) } ?? "from your body",
+                            c.reach(d), s.pan, s.tilt))
         }
     }
 
@@ -976,6 +993,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let PALM_HOLD = 1.5
     // Lost at the edge of the picture: keep turning that way for a moment to find them.
     private var search: (vpan: Double, until: Double)?
+    // Lost for good (no face, no body, the edge search over): once, turn back to where they
+    // were last seen (the server keeps that spot, from `api/seen` once a second).
+    private var lostAt: Double?, refindAt = 0.0, lastSeenSent = 0.0
     private var lastAim = CGPoint(x: 0.5, y: 0.38), lastVpan = 0.0, sent = (pan: 0.0, tilt: 0.0)
     private let EASE = 0.12   // s: how quickly the gimbal changes speed for the tracker
     // Debug window: everything it found, about 12 times a second. Costs nothing when closed.
@@ -1390,7 +1410,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if let pe = eyes { eyes = CGPoint(x: pe.x + (e.x - pe.x) * a, y: pe.y + (e.y - pe.y) * a) } else { eyes = e }
             lastSeen = now
             lastFaceBox = f; lastFaceAt = now
+            lostAt = nil
+            if mode == .on, now - lastSeenSent >= 1 { lastSeenSent = now; tellSeen(e) }
         } else if now - lastSeen > 0.8, eyes != nil {
+            if mode == .on { lostAt = now }
             // Gone. If they left at the side, they're probably just past it: keep turning
             // that way for a moment (at least 15°/s) to find them again.
             if mode == .on, abs(lastAim.x - 0.5) > 0.25, lastVpan != 0 {
@@ -1402,7 +1425,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // No face for a moment (looking away, or in profile): look for an upper body instead,
         // a few times a second, and pan with it. Tilt stays put: a body says little about
         // where the eyes are.
-        if seen == nil && (mode == .on || debugOn) && now - lastSeen > 0.3 && now - lastBodyLook >= 0.2 {
+        if seen == nil && (mode == .on || debugOn || locateOn) && now - lastSeen > 0.3 && now - lastBodyLook >= 0.2 {
             lastBodyLook = now
             let t1 = CACurrentMediaTime()
             let b = VNDetectHumanRectanglesRequest()
@@ -1441,10 +1464,16 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             } else {
                 search = nil
                 glideStop()
-                state = "No one in view: holding still"
+                if let l = lostAt, now - l > 2 {
+                    lostAt = nil; refindAt = now
+                    debugLog("Follow me: lost you, back to where you were last seen")
+                    API.send("api/refind", [:])
+                }
+                state = now - refindAt < 3 ? "Lost: back to where you were last seen" : "No one in view: holding still"
             }
         } else {
             glideStop()
+            lostAt = nil
             state = mode == .paused ? "Paused while you point the camera" : "Follow me is off: only watching"
         }
         if debugOn {
@@ -1475,11 +1504,12 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
         if now - lastUI > 0.1 {
             lastUI = now
-            let f = face, e = eyes, m = mode, b = body != nil
+            let f = face, e = eyes, m = mode, bt = body, b = bt != nil
             DispatchQueue.main.async {
                 guard let model = self.model else { return }
                 model.face = f
                 model.eyes = e
+                model.bodyTop = bt
                 if m == .on {
                     model.trackStatus = f != nil ? "Following your eyes." : b ? "Following you (face turned away)." : "No one in view. Holding position."
                 }
@@ -1681,6 +1711,15 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         guard abs(next - zoom) >= 0.01 else { sizing = false; return }
         zoom = next   // until the camera reports it
         API.send("api/zoom", ["zoom": next])
+    }
+
+    /// Tell the server how far off the middle the person is (degrees), so it knows where they
+    /// are while the camera moves: the spot that puts their eyes on the eye line.
+    private func tellSeen(_ e: CGPoint) {
+        let t = Lens.picture(portrait: portraitVideo), z = max(1, zoom)
+        let ang = { (d: Double, half: Double) in atan(d * 2 * half / z) * 180 / .pi }
+        API.send("api/seen", ["pan": ang(Double(e.x) - 0.5, t.x) * panSign,
+                              "tilt": -(ang(Double(e.y) - 0.5, t.y) - ang(EYE_Y - 0.5, t.y))])
     }
 
     private func searchStep(_ now: Double, _ vpan: Double) {
@@ -2974,6 +3013,8 @@ final class Room: ObservableObject {
     @Published var aim: SIMD3<Float>?
     @Published var person: SIMD3<Float>?
     @Published var personNote: String?
+    /// Out of sight: `person` is where they were last seen, drawn faded.
+    @Published var personLost = false
     @Published var show3D = false
     @Published var showCeiling = false
 }
@@ -4241,7 +4282,7 @@ struct RoomMap: View {
 struct Room3D: NSViewRepresentable {
     let cloud: RoomCloud
     var showCeiling = false
-    var aim: SIMD3<Float>? = nil, person: SIMD3<Float>? = nil
+    var aim: SIMD3<Float>? = nil, person: SIMD3<Float>? = nil, lost = false
     final class Coordinator { var id: UUID?; var ceiling: SCNNode?; var marks: SCNNode? }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> SCNView {
@@ -4255,7 +4296,7 @@ struct Room3D: NSViewRepresentable {
     func updateNSView(_ v: SCNView, context: Context) {
         context.coordinator.ceiling?.isHidden = !showCeiling
         // Every update, after the room is (re)built: the live marks.
-        defer { Room3D.mark(context.coordinator.marks, aim: aim, person: person, floorY: cloud.bottom < 0 ? cloud.bottom : -1.2) }
+        defer { Room3D.mark(context.coordinator.marks, aim: aim, person: person, lost: lost, floorY: cloud.bottom < 0 ? cloud.bottom : -1.2) }
         guard context.coordinator.id != cloud.id else { return }
         context.coordinator.id = cloud.id
         let scene = SCNScene()
@@ -4321,7 +4362,7 @@ struct Room3D: NSViewRepresentable {
     }
     /// Live marks: a cyan line from the camera to the spot it points at, and a green dot for
     /// the person it sees, on a pin down to a ring on the floor (so how high it is reads).
-    static func mark(_ node: SCNNode?, aim: SIMD3<Float>?, person: SIMD3<Float>?, floorY: Float) {
+    static func mark(_ node: SCNNode?, aim: SIMD3<Float>?, person: SIMD3<Float>?, lost: Bool, floorY: Float) {
         guard let node else { return }
         node.childNodes.forEach { $0.removeFromParentNode() }
         func mat(_ c: NSColor) -> SCNMaterial {
@@ -4344,10 +4385,12 @@ struct Room3D: NSViewRepresentable {
             node.addChildNode(ball(a, 0.05, .systemTeal))
         }
         if let p = person {
-            node.addChildNode(ball(p, 0.11, .systemGreen))
+            // Faded where they were last seen.
+            let green = NSColor.systemGreen.withAlphaComponent(lost ? 0.3 : 1)
+            node.addChildNode(ball(p, 0.11, green))
             let foot = SIMD3(p.x, floorY, p.z)
-            node.addChildNode(rod(p, foot, 0.01, NSColor.systemGreen.withAlphaComponent(0.7)))
-            let ring = SCNTube(innerRadius: 0.16, outerRadius: 0.2, height: 0.01); ring.materials = [mat(.systemGreen)]
+            node.addChildNode(rod(p, foot, 0.01, NSColor.systemGreen.withAlphaComponent(lost ? 0.2 : 0.7)))
+            let ring = SCNTube(innerRadius: 0.16, outerRadius: 0.2, height: 0.01); ring.materials = [mat(green)]
             let r = SCNNode(geometry: ring); r.simdPosition = foot + SIMD3(0, 0.01, 0)
             node.addChildNode(r)
         }
@@ -4430,13 +4473,13 @@ struct RoomView: View {
                 Color.black
                 if room.show3D {
                     if let c = room.cloud {
-                        Room3D(cloud: c, showCeiling: room.showCeiling, aim: room.aim, person: room.person)
+                        Room3D(cloud: c, showCeiling: room.showCeiling, aim: room.aim, person: room.person, lost: room.personLost)
                             .onAppear { m.locating(true) }
                             .onDisappear { m.locating(false) }
                             .overlay(alignment: .bottomLeading) {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    if let n = room.personNote { Text(n).foregroundStyle(Color.green) }
-                                    Text("Red: the camera. Cyan: where it points. Green: you, from your face's size (roughly).")
+                                    if let n = room.personNote { Text(n).foregroundStyle(Color.green.opacity(room.personLost ? 0.6 : 1)) }
+                                    Text("Red: the camera. Cyan: where it points. Green: you, from your face's size (roughly); faded: where you were last seen.")
                                         .foregroundStyle(.white.opacity(0.6))
                                 }
                                 .font(.system(size: 11)).padding(8)

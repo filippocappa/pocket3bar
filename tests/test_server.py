@@ -64,6 +64,17 @@ class GimbalTest(CameraTest):
         self.assertEqual(self.pantilt(), (10, -20))
         self.assertTrue(server.gimbal.hold)
 
+    def test_refind_turns_back_to_where_the_person_was_last_seen(self):
+        server.gimbal.seen = None
+        server.handle("/api/goto", {"pan": 20, "tilt": -10})
+        server.handle("/api/seen", {"pan": 5, "tilt": 2})
+        server.handle("/api/goto", {"pan": 80, "tilt": 0})
+        self.assertEqual(server.handle("/api/refind", {})["target"], (25, -8))
+        self.assertEqual(self.pantilt(), (25, -8))
+        server.gimbal.seen = (0, 0, time.time() - 700)   # too long ago: stays put
+        self.assertIsNone(server.handle("/api/refind", {})["target"])
+        self.assertEqual(self.pantilt(), (25, -8))
+
     def test_goto_clamps_to_the_camera_range(self):
         server.handle("/api/goto", {"pan": 300, "tilt": -200})
         self.assertEqual(self.pantilt(), (180, -90))

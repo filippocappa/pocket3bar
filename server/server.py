@@ -159,6 +159,9 @@ class Gimbal:
         self.ease = GLIDE_EASE
         # Travel (saved shots): pan, tilt, zoom and horizon ease together along a path.
         self.path = None
+        # Follow me: where the person was last seen, (pan, tilt, when), to turn back to
+        # once they've been out of sight for a moment.
+        self.seen = None
         threading.Thread(target=self._loop, daemon=True).start()
 
     def ensure(self):
@@ -414,6 +417,19 @@ def handle(path, body):
         gimbal.goto(float(body["pan"]), float(body["tilt"]))
     elif path == "/api/nudge":
         gimbal.nudge(float(body.get("pan", 0)), float(body.get("tilt", 0)))
+    elif path == "/api/seen":
+        # Follow me sees the person this far (degrees) off the middle of the picture.
+        # Kept light like /api/track: no full state read back.
+        base = gimbal.target or gimbal.position()
+        gimbal.seen = (base[0] + float(body.get("pan", 0)), base[1] + float(body.get("tilt", 0)), time.time())
+        return {"ok": True}
+    elif path == "/api/refind":
+        # Lost for a moment: back to where they were last seen, if that was lately.
+        s = gimbal.seen
+        if not s or time.time() - s[2] > float(body.get("within", 600)):
+            return {"ok": True, "target": None}
+        note(f"lost the person: back to where they were last seen, pan {s[0]:.0f} tilt {s[1]:.0f}")
+        return {"ok": True, "target": gimbal.goto(s[0], s[1])}
     elif path == "/api/release":
         note("released: asked by the app")
         gimbal.release()
