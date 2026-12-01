@@ -281,7 +281,24 @@ class Handler(BaseHTTPRequestHandler):
         self._api(body)
 
 
+def exit_with_parent(parent):
+    """Exit when the app that started us goes away (quit, crash or force-quit), so a held
+    gimbal position isn't re-sent forever by an orphaned server."""
+    def watch():
+        while True:
+            time.sleep(1)
+            if os.getppid() != parent:
+                os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
+
+
 if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--parent", type=int, help="exit when this process (the app) exits")
+    args = ap.parse_args()
+    if args.parent:
+        exit_with_parent(args.parent)
     if not os.path.exists(UVCCTL):
         raise SystemExit("uvcctl helper missing; build it with: clang -O2 -o uvcctl uvcctl.c "
                          "-framework IOKit -framework CoreFoundation")

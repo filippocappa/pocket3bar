@@ -106,6 +106,13 @@ final class Model: ObservableObject {
     let tracker = Tracker()
     private var moveTimer: Timer?
     private var lastServerStart = 0.0
+    private var server: Process?
+
+    /// Stop the server we started, so it stops re-sending a held gimbal position.
+    func stopServer() {
+        if let server, server.isRunning { server.terminate() }
+        server = nil
+    }
     private var lastAutoOpen = 0.0
     private var cameraWasBusy = false
     var onMeetingStart: (() -> Void)?
@@ -187,7 +194,9 @@ final class Model: ObservableObject {
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: python)
-        p.arguments = ["-B", SERVER_DIR + "/server.py"]
+        // --parent: the server exits on its own if this app goes away, even after a crash.
+        p.arguments = ["-B", SERVER_DIR + "/server.py",
+                       "--parent", String(ProcessInfo.processInfo.processIdentifier)]
         p.currentDirectoryURL = URL(fileURLWithPath: SERVER_DIR)
         let logPath = LOG_DIR + "/Pocket3Bar-server.log"
         if !FileManager.default.fileExists(atPath: logPath) { FileManager.default.createFile(atPath: logPath, contents: nil) }
@@ -198,6 +207,7 @@ final class Model: ObservableObject {
             p.standardError = log
         }
         try? p.run()
+        server = p
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refresh() }
     }
 
@@ -827,6 +837,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.model.popoverOpen = false }
         }
         updateIcon()
+    }
+
+    func applicationWillTerminate(_ n: Notification) {
+        MainActor.assumeIsolated { model?.stopServer() }
     }
 
     func updateIcon() {
