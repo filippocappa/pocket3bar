@@ -881,7 +881,7 @@ struct TrackDebug {
     var palmHeld = 0.0, palmNeeded = 1.0, gestures = false
     var aim = CGPoint(x: 0.5, y: 0.38), dead = CGRect.zero
     var ex: Double?, ey: Double?, vpan = 0.0, vtilt = 0.0
-    var yourPan = 0.0   // how fast you move across the room, °/s in pan terms
+    var yourPan = 0.0, yourTilt = 0.0   // how fast you move across the room and up/down, °/s like pan and tilt
     var state = "", following = false, mirrored = false, span = ""
     var looks = 0.0, faceMs = 0.0, bodyMs: Double?, handMs: Double?
     var horizon: Double?   // degrees, Vision's guess; positive = rises to the right
@@ -984,14 +984,15 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var palmArmed = true, lastPalm = 0.0
     private let PALM_HOLD = 1.5
     // Lost at the edge of the picture: keep turning that way for a moment to find them.
-    private var search: (vpan: Double, until: Double)?
+    private var search: (vpan: Double, vtilt: Double, until: Double)?
     // Lost for good (no face, no body, the edge search over): once, turn back to where they
     // were last seen (the server keeps that spot, from `api/seen` once a second).
     private var lostAt: Double?, refindAt = 0.0, lastSeenSent = 0.0
     // Where you're heading: how fast you move across the room (°/s, the same way round as a
     // pan speed), from where you are in the picture plus how the camera turned meanwhile.
     // Followed with, and kept going with for a moment when you're lost.
-    private var yourPan = 0.0, lastSpot: (off: Double, at: Double, cam: Double, face: Bool)?
+    private var yourPan = 0.0, yourTilt = 0.0
+    private var lastSpot: (off: Double, offY: Double, at: Double, cam: Double, camY: Double, face: Bool)?
     private var heading = false   // the current search follows where you were heading
     private var lastAim = CGPoint(x: 0.5, y: 0.38), lastVpan = 0.0, sent = (pan: 0.0, tilt: 0.0)
     private let EASE = 0.12   // s: how quickly the gimbal changes speed for the tracker
@@ -1449,10 +1450,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 step(now, aim: b, face: false, fresh: bodySeen == now)
                 state = "Face turned away: following your body"
             } else if let s = search, now < s.until {
-                searchStep(now, s.vpan)
-                let way = (s.vpan > 0) == (panSign > 0) ? "right" : "left"
-                state = heading ? String(format: "Lost: going on %@ the way you were heading (%.0f°/s)", way, abs(s.vpan))
-                                : "Lost at the edge: looking " + way
+                searchStep(now, s.vpan, s.vtilt)
+                let side = s.vpan == 0 ? nil : (s.vpan > 0) == (panSign > 0) ? "right" : "left"
+                let way = [s.vtilt == 0 ? nil : s.vtilt > 0 ? "up" : "down", side].compactMap { $0 }.joined(separator: " and ")
+                state = heading ? "Lost: going on \(way), the way you were heading" : "Lost at the edge: looking " + way
             } else {
                 search = nil
                 glideStop()
@@ -1668,9 +1669,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let lim = { (x: Double, k: Double) in max(-vmax * k, min(vmax * k, x)) }
         let bx = boost(ex), by = boost(ey)
         // Plus part of how fast you're moving, so it keeps pace instead of always catching up.
-        let ahead = abs(yourPan) > 6 ? yourPan * 0.5 : 0
+        let ahead = abs(yourPan) > 6 ? yourPan * 0.5 : 0, aheadY = face && abs(yourTilt) > 6 ? yourTilt * 0.5 : 0
         let vpan = movingX ? lim(panSign * ex * (spanX / zoom) * gain * bx + ahead, bx) : 0
-        let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain * by, by) : 0
+        let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain * by + aheadY, by) : 0
         if vpan == 0 && vtilt == 0 && !gliding { return }
         gliding = vpan != 0 || vtilt != 0
         lastStep = now
@@ -1687,14 +1688,21 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private func noteMotion(_ p: CGPoint, face: Bool, _ now: Double) {
         let t = Lens.picture(portrait: portraitVideo), z = max(1, zoom)
         let off = atan((Double(p.x) - 0.5) * 2 * t.x / z) * 180 / .pi * panSign
+        let offY = -atan((Double(p.y) - 0.5) * 2 * t.y / z) * 180 / .pi   // up is +, like tilt
         if let l = lastSpot, l.face == face, now - l.at > 0.03, now - l.at < 0.5 {
-            let r = (l.cam + sent.pan) / 2 + (off - l.off) / (now - l.at)
-            yourPan = max(-90, min(90, yourPan + (r - yourPan) * min(1, (now - l.at) / 0.35)))
+            let dt = now - l.at, k = min(1, dt / 0.35)
+            let r = (l.cam + sent.pan) / 2 + (off - l.off) / dt
+            yourPan = max(-90, min(90, yourPan + (r - yourPan) * k))
+            // Up and down only from the face: the top of a body box jumps about.
+            if face {
+                let rY = (l.camY + sent.tilt) / 2 + (offY - l.offY) / dt
+                yourTilt = max(-60, min(60, yourTilt + (rY - yourTilt) * k))
+            }
         } else if lastSpot.map({ now - $0.at >= 0.5 }) ?? true {
-            yourPan = 0
+            yourPan = 0; yourTilt = 0
         }
-        lastSpot = (off, now, sent.pan, face)
-        if debugOn { dbg.yourPan = yourPan }
+        lastSpot = (off, offY, now, sent.pan, sent.tilt, face)
+        if debugOn { dbg.yourPan = yourPan; dbg.yourTilt = yourTilt }
     }
 
     /// Lost: if you were moving across the room, keep turning the way you were heading at
@@ -1702,13 +1710,15 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// 15°/s). After that, `lostAt` turns back to where you were last seen.
     private func lookOn(_ now: Double) {
         let vmax = 15 + pace * 12
-        if abs(yourPan) > 8 {
+        let on = { (v: Double, least: Double) in abs(v) > 8 ? (v < 0 ? -1 : 1) * min(vmax, max(abs(v), least)) : 0 }
+        let vp = on(yourPan, 15), vt = on(yourTilt, 10)
+        if vp != 0 || vt != 0 {
             heading = true
-            search = ((yourPan < 0 ? -1 : 1) * min(vmax, max(abs(yourPan), 15)), now + 1.5)
-            debugLog(String(format: "Follow me: lost you while you moved %.0f°/s, going on that way", yourPan))
+            search = (vp, vt, now + 1.5)
+            debugLog(String(format: "Follow me: lost you while you moved %.0f°/s across, %.0f°/s up, going on that way", yourPan, yourTilt))
         } else if abs(lastAim.x - 0.5) > 0.25, lastVpan != 0 {
             heading = false
-            search = ((lastVpan < 0 ? -1 : 1) * max(abs(lastVpan), 15), now + 1.5)
+            search = ((lastVpan < 0 ? -1 : 1) * max(abs(lastVpan), 15), 0, now + 1.5)
         }
     }
 
@@ -1721,13 +1731,13 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                               "tilt": -(ang(Double(e.y) - 0.5, t.y) - ang(EYE_Y - 0.5, t.y))])
     }
 
-    private func searchStep(_ now: Double, _ vpan: Double) {
+    private func searchStep(_ now: Double, _ vpan: Double, _ vtilt: Double) {
         guard !busy, now - lastStep >= 0.1 else { return }
         lastStep = now
         busy = true
         gliding = true
-        sent = (vpan, 0)
-        API.send("api/glide", ["pan": vpan, "tilt": 0, "ease": EASE]) { [weak self] in self?.queue.async { self?.busy = false } }
+        sent = (vpan, vtilt)
+        API.send("api/glide", ["pan": vpan, "tilt": vtilt, "ease": EASE]) { [weak self] in self?.queue.async { self?.busy = false } }
     }
 
     private func glideStop() {
@@ -2808,8 +2818,11 @@ struct DebugView: View {
                     row("off target x", d.ex.map { String(format: "%+.2f", $0) } ?? "–")
                     row("off target y", d.ey.map { String(format: "%+.2f", $0) } ?? "–")
                     row("speed sent", String(format: "pan %.1f°/s  tilt %.1f°/s", d.vpan, d.vtilt))
-                    row("you're moving", abs(d.yourPan) < 3 ? "still" : String(format: "%.0f°/s %@", abs(d.yourPan),
-                                                                               (d.yourPan > 0) == (m.tracker.panDirection > 0) ? "right" : "left"))
+                    row("you're moving", {
+                        let x = abs(d.yourPan) < 3 ? nil : String(format: "%.0f°/s %@", abs(d.yourPan), (d.yourPan > 0) == (m.tracker.panDirection > 0) ? "right" : "left")
+                        let y = abs(d.yourTilt) < 3 ? nil : String(format: "%.0f°/s %@", abs(d.yourTilt), d.yourTilt > 0 ? "up" : "down")
+                        return [x, y].compactMap { $0 }.joined(separator: ", ").isEmpty ? "still" : [x, y].compactMap { $0 }.joined(separator: ", ")
+                    }())
                     row("looks", String(format: "%.0f a second, %.0f ms each", d.looks, d.faceMs))
                     if let b = d.bodyMs { row("body look", String(format: "%.0f ms, %d found", b, d.bodies.count)) }
                 }
