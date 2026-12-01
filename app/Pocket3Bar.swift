@@ -336,13 +336,24 @@ final class Model: ObservableObject {
                 try await Depth.install { [weak self] s in self?.room.status = s }
                 room.status = "Working out the depth in \(stops.count) views…"
                 let t0 = CACurrentMediaTime()
-                let c = try await Task.detached(priority: .userInitiated) { try Depth.build(stops) }.value
+                let say: @Sendable (String) -> Void = { s in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.room.busy else { return }
+                        self.room.status = s + String(format: " %.0f s", CACurrentMediaTime() - t0)
+                    }
+                }
+                let c = try await Task.detached(priority: .userInitiated) { try Depth.build(stops, progress: say) }.value
                 room.cloud = c
                 room.show3D = true
                 room.status = "\(c.count / 1000)k points from \(stops.count) views. Drag to turn it, scroll to zoom."
                     + (c.box.isEmpty ? "" : " Yellow: the room's outline (dashed where the camera couldn't see).")
                     + (c.box.count == 4 ? String(format: " About %.1f × %.1f m", simd_distance(c.box[0], c.box[1]), simd_distance(c.box[1], c.box[2]))
                        + (c.floor > 0 ? String(format: ", the camera %.1f m above the floor", c.floor) : "") + " (roughly: ±15%)." : "")
+                    + (c.notches.isEmpty ? "" : " \(c.notches.count) recess\(c.notches.count == 1 ? "" : "es") in the walls.")
+                    + (c.roof.map { r in
+                        let deg = r.planes.map { atan(abs($0.k)) * 180 / .pi }.max() ?? 0
+                        return deg < 3 ? " Flat ceiling." : String(format: " The ceiling slopes about %.0f°%@.", deg, r.planes.count == 2 ? " both ways" : "")
+                    } ?? "")
                 debugLog(String(format: "room 3D: %d points, %d edge points, %.1f s; scales %@", c.count, c.edgeCount,
                                 CACurrentMediaTime() - t0, c.note))
             } catch {
@@ -3020,7 +3031,7 @@ enum Depth {
         String(format: "%+04.0f", s.pan) + (abs(s.tilt) > 3 ? String(format: "t%+03.0f", s.tilt) : "")
     }
 
-    static func build(_ given: [ScanStop]) throws -> RoomCloud {
+    static func build(_ given: [ScanStop], progress: @escaping @Sendable (String) -> Void = { _ in }) throws -> RoomCloud {
         let stops = alignPans(given)
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .all
@@ -3039,7 +3050,9 @@ enum Depth {
         // The last scan's files are replaced afterwards, not before: they may be what's being rebuilt.
         let old = (try? FileManager.default.contentsOfDirectory(at: scanDir, includingPropertiesForKeys: nil)) ?? []
         var kept = Set<String>()
-        for s in stops {
+        for (i, s) in stops.enumerated() {
+            progress(String(format: "Depth of each picture: %d of %d (looking %.0f°, %@)…", i + 1, stops.count, s.pan,
+                            s.tilt > 3 ? "up" : s.tilt < -3 ? "down" : "level"))
             let name = fileName(s)
             kept.formUnion(["view\(name).jpg", "view\(name).json", "depth\(name).png"])
             guard let m = map(model, s.image, s.half, pitch: s.tilt * .pi / 180) else { continue }
@@ -3082,6 +3095,7 @@ enum Depth {
         // (the middle of all those ratios, so people and odd pixels don't count). Then all the
         // views' numbers at once, in logs, each held near 1: so nothing can shrink away, and the
         // room keeps MoGe's size. A point 1 ahead of view k is `f` ahead of view j.
+        progress("Matching the overlaps between the \(views.count) pictures, so they agree on size…")
         struct Pair { let k: Int, j: Int, m: Double, n: Int }
         var pairs: [Pair] = []
         for k in views.indices {
@@ -3197,6 +3211,7 @@ enum Depth {
             }
             return (best?.0 ?? -1, second?.0)
         }
+        progress("Joining the pictures into one cloud of points…")
         var out = RoomCloud()
         var plan: [(Float, Float, Int)] = []   // seen from above, wall height only: for checking
         var wallish: [Bool] = []   // per point: above the camera and not a person, so most likely wall
@@ -3290,6 +3305,7 @@ enum Depth {
             plan.append((out.xyz[i], out.xyz[i + 2], Int(out.view[i / 3])))
         }
         out.viewTilt = views.map { Float($0.s.tilt) }
+        progress("Finding the floor, the walls, the recesses and the roof…")
         let layout = squareUp(&out, wallish, floor: floorH.map { Float($0) })
         out.note += "; " + layout
         if let h = floorH {
@@ -3304,6 +3320,8 @@ enum Depth {
         // picture you weren't in. What no view saw takes the surface's usual colour.
         var painted: [String] = []
         func paint(_ p: [SIMD3<Float>], inward: SIMD3<Float>, name: String, shape: [SIMD3<Float>]? = nil) -> RoomCloud.Surface {
+            let kind = name.prefix { $0.isLetter }, num = (Int(name.dropFirst(kind.count)) ?? 0) + 1
+            progress("Painting the photos onto the \(kind == "roof" ? "ceiling" : kind) \(num)…")
             // The floor is seen at a slant, where the model's depth is at its worst: there a level
             // spot within 50% will do (the desk top is 2.4× nearer than the floor under it).
             let isFloor = inward.y > 0.5, level = abs(inward.y) > 0.5
