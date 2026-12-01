@@ -508,7 +508,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var inCall = false
     private var lastHandLook = 0.0, palmSince: Double?, palmAt: CGPoint?, palmMiss = 0
     private var palmArmed = true, lastPalm = 0.0
-    private let PALM_HOLD = 1.0
+    private let PALM_HOLD = 1.5
     // Lost at the edge of the picture: keep turning that way for a moment to find them.
     private var search: (vpan: Double, until: Double)?
     private var lastAim = CGPoint(x: 0.5, y: 0.38), lastVpan = 0.0, sent = (pan: 0.0, tilt: 0.0)
@@ -884,7 +884,8 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     private func center(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
 
-    /// Four looks a second (each takes 5–30 ms) for an open hand held still for a second. A wave moves, so saying
+    /// Four looks a second (each takes 5–30 ms) for an open hand, clear of the face, held still
+    /// for 1.5 s. A wave moves, so saying
     /// hello on a call doesn't count; the hand has to come down before it counts again.
     private func lookForPalm(_ pic: CIImage, _ now: Double) {
         guard now - lastHandLook >= 0.25 else { return }
@@ -893,7 +894,17 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let req = VNDetectHumanHandPoseRequest()
         req.maximumHandCount = 2
         try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
-        let checks = (req.results ?? []).map { Tracker.palmCheck($0) }
+        // A hand on or next to the face (chin on your palm, scratching your head) doesn't
+        // count: it has to be raised clear of it, at least half a face width away.
+        let near = face.map { $0.insetBy(dx: -$0.width * 0.5, dy: -$0.height * 0.25) }
+        let checks = (req.results ?? []).map { h -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) in
+            let c = Tracker.palmCheck(h)
+            let pts = c.joints.compactMap { $0 }
+            guard c.wrist != nil, let near, let x0 = pts.map(\.x).min(), let x1 = pts.map(\.x).max(),
+                  let y0 = pts.map(\.y).min(), let y1 = pts.map(\.y).max(),
+                  CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).intersects(near) else { return c }
+            return (nil, "too close to your face", c.joints)
+        }
         if debugOn {
             dbg.handMs = (CACurrentMediaTime() - t0) * 1000
             dbg.hands = checks.map { ($0.joints, $0.note, $0.wrist != nil) }
@@ -1970,7 +1981,7 @@ struct DebugView: View {
                     ProgressView(value: min(d.palmHeld, d.palmNeeded), total: d.palmNeeded)
                         .controlSize(.small)
                     if let ms = d.handMs { row("hand look", String(format: "%.0f ms, 4 a second", ms)) }
-                    Text("Hold an open hand still, fingers up, for a second.")
+                    Text("Raise an open hand, fingers up, away from your face, and hold it still for 1.5 s. It's the only gesture: it turns Follow me on or off.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 4) {
@@ -1979,7 +1990,14 @@ struct DebugView: View {
                     row("picture tilt", d.horizon.map { abs($0) < 0.5 ? "level" :
                         String(format: "%.1f° %@", abs($0), $0 > 0 ? "up to the right" : "down to the right") } ?? "can't tell")
                     row("horizon setting", m.state.map { "\(Int($0.roll))°" } ?? "–")
-                    Text("Cyan line: Vision's guess at the room's horizon, from its lines (an estimate: a tilted shelf can fool it). The gimbal keeps the picture level on its own, however the camera is mounted, so if it's off with the horizon setting at 0°, straighten it with Tilt horizon.")
+                    if let h = d.horizon, abs(h) >= 0.5, let s = m.state {
+                        // Positive roll lifts the right side, so take the tilt off it.
+                        let to = Int(max(-30, min(30, (s.roll - h).rounded())))
+                        Button("Straighten (horizon setting \(to)°)") {
+                            m.rollDraft = Double(to); m.letGo(zoom: false); m.post("api/roll", ["roll": to])
+                        }.controlSize(.small)
+                    }
+                    Text("Cyan line: Vision's guess at the room's horizon, from the straight lines it sees in the picture (not your face, since heads tilt). An estimate: shelves, walls seen at an angle and the wide lens can fool it, so it changes as the camera turns. Straighten uses it; check against a door frame in the middle of the picture.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 4) {
