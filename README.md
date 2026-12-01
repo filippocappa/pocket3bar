@@ -17,7 +17,7 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 | **Lens** | Zoom 1–4× and **Tilt horizon** (roll; snaps to level when you slide back towards 0). Click a slider's name to reset it |
 | **Saved shots** | Four slots that remember where the camera points (not screenshots), each with a small picture to recognise it. Click an empty one to save the current shot, click a saved one and the camera glides back to it (pan, tilt, zoom and horizon together, easing in and out). ⌥-click to replace, hover and click × (or right-click) to delete |
 | **Face tracking** | Follows the point between your eyes and glides there smoothly; keeps running with the menu closed |
-| **Hand gestures** | Raise an open hand and hold it still for a second to turn Follow me on or off (a wave doesn't count). Watched only while the camera is on anyway: in a call, with Follow me, or with the preview. Off in Settings |
+| **Hand gestures** | Raise an open hand, fingers up and clear of your face, and hold it still for 1.5 s to turn Follow me on or off (a wave, or your chin on your hand, doesn't count). Watched only while the camera is on anyway: in a call, with Follow me, or with the preview. Off in Settings |
 | **Shortcuts** | Global ⌃⌥ shortcuts that work in any app, plus `pocket3bar://` links for the Shortcuts app and Stream Deck (below) |
 | **Settings** | Joystick speed, tracking pace, live preview, open at login, open when a meeting starts, web panel (Settings at the bottom of the menu) |
 | **Live preview** | 16:9 preview with the face box and eye line |
