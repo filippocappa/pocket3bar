@@ -1457,7 +1457,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             } else {
                 search = nil
                 glideStop()
-                if let l = lostAt, now - l > 2 {
+                // After going on the way you were heading, wait there a while first: you're
+                // more likely further that way than back where you were.
+                if let l = lostAt, now - l > (heading ? 6.5 : 2) {
                     lostAt = nil; refindAt = now
                     debugLog("Follow me: lost you, back to where you were last seen")
                     API.send("api/refind", [:])
@@ -1671,7 +1673,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // Plus part of how fast you're moving, so it keeps pace instead of always catching up.
         let ahead = abs(yourPan) > 6 ? yourPan * 0.5 : 0, aheadY = face && abs(yourTilt) > 6 ? yourTilt * 0.5 : 0
         let vpan = movingX ? lim(panSign * ex * (spanX / zoom) * gain * bx + ahead, bx) : 0
-        let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain * by + aheadY, by) : 0
+        // A body whose top is cut off by the picture's top edge (stood up, face out of the
+        // picture): tilt up until the head is back in. Otherwise a body says nothing about height.
+        let bodyUp = !face && Double(e.y) < 0.08 ? min(vmax, 20 + max(0, yourTilt)) : 0
+        let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain * by + aheadY, by) : bodyUp
         if vpan == 0 && vtilt == 0 && !gliding { return }
         gliding = vpan != 0 || vtilt != 0
         lastStep = now
@@ -1690,7 +1695,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let off = atan((Double(p.x) - 0.5) * 2 * t.x / z) * 180 / .pi * panSign
         let offY = -atan((Double(p.y) - 0.5) * 2 * t.y / z) * 180 / .pi   // up is +, like tilt
         if let l = lastSpot, l.face == face, now - l.at > 0.03, now - l.at < 0.5 {
-            let dt = now - l.at, k = min(1, dt / 0.35)
+            let dt = now - l.at, k = min(1, dt / 0.25)
             let r = (l.cam + sent.pan) / 2 + (off - l.off) / dt
             yourPan = max(-90, min(90, yourPan + (r - yourPan) * k))
             // Up and down only from the face: the top of a body box jumps about.
@@ -1709,13 +1714,21 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// your speed for a moment; if you left at the side, keep turning that way (at least
     /// 15°/s). After that, `lostAt` turns back to where you were last seen.
     private func lookOn(_ now: Double) {
+        // Already looking (the face went, then the body): don't start over.
+        if let s = search, now < s.until { return }
+        heading = false
         let vmax = 15 + pace * 12
-        let on = { (v: Double, least: Double) in abs(v) > 8 ? (v < 0 ? -1 : 1) * min(vmax, max(abs(v), least)) : 0 }
-        let vp = on(yourPan, 15), vt = on(yourTilt, 10)
+        let on = { (v: Double, least: Double, more: Double) in abs(v) > 8 ? (v < 0 ? -1 : 1) * min(vmax, max(abs(v) * more, least)) : 0 }
+        // Up and down: a bit faster than measured (the smoothing lags a quick stand-up), and
+        // straight up or down if the face left at the top or bottom edge.
+        let vp = on(yourPan, 15, 1)
+        var vt = on(yourTilt, 20, 1.2)
+        if vt == 0, lastAim.y < 0.15 || lastAim.y > 0.85 { vt = (lastAim.y < 0.5 ? 1 : -1) * 20 }
         if vp != 0 || vt != 0 {
             heading = true
             search = (vp, vt, now + 1.5)
-            debugLog(String(format: "Follow me: lost you while you moved %.0f°/s across, %.0f°/s up, going on that way", yourPan, yourTilt))
+            debugLog(String(format: "Follow me: lost you while you moved %.0f°/s across, %.0f°/s up (last at %.2f, %.2f): going on %.0f°/s across, %.0f°/s up",
+                            yourPan, yourTilt, lastAim.x, lastAim.y, vp, vt))
         } else if abs(lastAim.x - 0.5) > 0.25, lastVpan != 0 {
             heading = false
             search = ((lastVpan < 0 ? -1 : 1) * max(abs(lastVpan), 15), 0, now + 1.5)
