@@ -1983,22 +1983,27 @@ struct PanelView: View {
                            in: s.ranges.zoom[0]...max(s.ranges.zoom[1], s.ranges.zoom[0] + 0.1),
                            onEditingChanged: { if $0 { m.zoomSettleBy = nil } else { m.letGo(zoom: true) } })
                 }
-                slider("Tilt horizon", value: "\(Int(m.rollDraft ?? s.roll))°", reset: "Click to level the horizon",
-                       onReset: { m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0]) }) {
+                // Level isn't always 0°: Find the horizon measures what this camera needs (often 1°).
+                let r = Int(m.rollDraft ?? s.roll)
+                slider("Tilt horizon", value: r == m.levelRoll && r != 0 ? "\(r)° · level" : "\(r)°",
+                       reset: m.levelRoll == 0 ? "Click to level the horizon"
+                           : "Click to level the horizon (\(m.levelRoll)°: what Find the horizon measured for this camera)",
+                       onReset: { m.rollDraft = Double(m.levelRoll); m.letGo(zoom: false); m.post("api/roll", ["roll": m.levelRoll]) }) {
                     Slider(value: Binding(get: { m.rollDraft ?? s.roll },
                                           set: { raw in
-                                                  // Coming back towards level, ±1° snaps to 0 (with a tick), so
-                                                  // it's easy to land on. Every other value, 1° included when
-                                                  // moving out from 0, can still be set.
+                                                  // Coming back towards level (the measured setting, often 1°,
+                                                  // else 0), ±1° snaps onto it (with a tick), so it's easy to
+                                                  // land on. Every other value, moving out from level, can be set.
+                                                  let L = Double(m.levelRoll)
                                                   let pos = raw.rounded()
                                                   let last = m.rollLast ?? (m.rollDraft ?? s.roll)
                                                   m.rollLast = pos
-                                                  if abs(pos) <= 1 { if abs(last) > 1 { m.rollSnapped = true } }
+                                                  if abs(pos - L) <= 1 { if abs(last - L) > 1 { m.rollSnapped = true } }
                                                   else { m.rollSnapped = false }
-                                                  let r = m.rollSnapped ? 0 : pos
+                                                  let r = m.rollSnapped ? L : pos
                                                   let was = m.rollDraft ?? s.roll
                                                   if r != was {
-                                                      if r == 0 { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+                                                      if r == L { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
                                                       m.rollDraft = r; m.post("api/roll", ["roll": Int(r)])
                                                   } }),
                            in: s.ranges.roll[0]...max(s.ranges.roll[1], s.ranges.roll[0] + 1),
