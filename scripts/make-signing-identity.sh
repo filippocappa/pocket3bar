@@ -27,4 +27,9 @@ PW=$(/usr/bin/openssl rand -hex 12)
 /usr/bin/openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" -name "$IDENT" \
   -out "$TMP/id.p12" -passout "pass:$PW"
 security import "$TMP/id.p12" -k "$HOME/Library/Keychains/login.keychain-db" -P "$PW" -T /usr/bin/codesign
+# Let codesign use the key without asking for the keychain password on every build.
+# (This asks for your login password once.)
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s -l "$IDENT" \
+  "$HOME/Library/Keychains/login.keychain-db" >/dev/null || \
+  echo "note: click 'Always Allow' the first time codesign asks for the key"
 echo "created '$IDENT' (it shows as not trusted; that's expected for a self-signed identity)"

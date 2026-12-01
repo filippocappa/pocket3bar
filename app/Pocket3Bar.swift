@@ -682,16 +682,15 @@ struct Joystick: View {
 /// Big two-line button with a round icon, like a Control Center module.
 struct ActionTile: View {
     let title: String, subtitle: String, symbol: String
-    var prominent = false
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(prominent ? Color.white : Color.primary)
+                    .foregroundStyle(Color.primary)
                     .frame(width: 28, height: 28)
-                    .background(Circle().fill(prominent ? Color.accentColor : Color.primary.opacity(0.08)))
+                    .background(Circle().fill(Color.primary.opacity(0.08)))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                     Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
@@ -839,7 +838,7 @@ struct PanelView: View {
         HStack(spacing: 8) {
             ActionTile(title: s.pan > 90 ? "Turn to front" : "Turn to selfie",
                        subtitle: s.pan > 90 ? "Facing selfie" : "Facing front",
-                       symbol: "arrow.triangle.2.circlepath", prominent: true) { m.flip() }
+                       symbol: "arrow.triangle.2.circlepath") { m.flip() }
             ActionTile(title: "Level", subtitle: "Straight ahead",
                        symbol: "scope") { m.recentre() }
         }
