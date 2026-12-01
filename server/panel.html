@@ -113,10 +113,11 @@
       </div>
       <div class="row" style="margin-top:12px">
         <button id="holdBtn" title="Space">Released</button>
+        <button id="flip" title="Turn between front and selfie (F)">Flip</button>
       </div>
       <label class="slider"><span>Speed</span><input type="range" id="speed" min="1" max="10" value="3"><span id="speedV">3°</span></label>
       <p class="hint">While <b>Holding</b>, the camera stays where you point it. <b>Release</b> hands framing back to the camera's follow / tracking.</p>
-      <p class="hint">Front / selfie is switched on the camera itself. Moves stay on that side. Keep the camera body fairly upright: if it leans far forward, a move can flip selfie to front.</p>
+      <p class="hint"><b>Flip</b> turns the camera between front and selfie. Pan covers about −35° to 215°; the gimbal can't spin a full circle. Keep the camera body fairly upright: if it leans far forward, it can flip selfie to front on its own.</p>
     </section>
 
     <section class="card">
@@ -132,7 +133,7 @@
       <p class="hint">Click to recall · <kbd>⇧</kbd>+click or <kbd>⇧</kbd>+<kbd>1</kbd>–<kbd>4</kbd> to save current shot.</p>
     </section>
 
-    <p class="hint">Keys: <kbd>←↑↓→</kbd> move · <kbd>+</kbd>/<kbd>−</kbd> zoom · <kbd>L</kbd> level · <kbd>Space</kbd> hold/release · <kbd>1</kbd>–<kbd>4</kbd> presets · <kbd>T</kbd> tracking</p>
+    <p class="hint">Keys: <kbd>←↑↓→</kbd> move · <kbd>+</kbd>/<kbd>−</kbd> zoom · <kbd>L</kbd> level · <kbd>F</kbd> flip · <kbd>Space</kbd> hold/release · <kbd>1</kbd>–<kbd>4</kbd> presets · <kbd>T</kbd> tracking</p>
   </div>
 </main>
 
@@ -202,6 +203,7 @@ document.querySelectorAll("[data-n]").forEach((b) => {
   ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => b.addEventListener(ev, stopMove));
 });
 $("level").onclick = () => { pauseTracking(); api("/api/level", {}); };
+$("flip").onclick = () => { pauseTracking(); api("/api/flip", {}); };
 $("holdBtn").onclick = () => {
   if (!S) return;
   if (S.hold) { setTracking("off"); api("/api/release", {}); }
@@ -230,6 +232,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "+" || e.key === "=") api("/api/zoom", { zoom: S.zoom + 0.2 });
   else if (e.key === "-" || e.key === "_") api("/api/zoom", { zoom: S.zoom - 0.2 });
   else if (e.key === "l" || e.key === "L") api("/api/level", {});
+  else if (e.key === "f" || e.key === "F") { pauseTracking(); api("/api/flip", {}); }
   else if (e.key === "t" || e.key === "T") $("trackBtn").click();
   else if (e.key === " ") { e.preventDefault(); $("holdBtn").click(); }
   else if (/^Digit[1-4]$/.test(e.code)) preset(+e.code.slice(5), e.shiftKey);

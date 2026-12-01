@@ -16,7 +16,7 @@ Measured on one Osmo Pocket 3 connected to a Mac running macOS 15. None of it is
   Requests: GET_CUR `0x81`, GET_MIN `0x82`, GET_MAX `0x83`, GET_INFO `0x86`. Each set or get takes about 18 ms. [server/uvcctl.c](../server/uvcctl.c) sends them without opening the device, so it works while another app streams video.
 
 - **Holding a position:** the gimbal holds a commanded pan/tilt only while it keeps receiving it. Stop sending and it returns to its own follow behaviour within a few seconds.
-- **Pan range by facing:** about −35° to 40° when facing front, and 145° to 215° in selfie. A pan command never switches sides; front/selfie is chosen on the camera.
+- **Pan range:** the camera reports −35° to 215° and, on firmware 0504, a single absolute pan command moves anywhere in it, including from selfie (about 180°) to front (about 0°) and back. It stays on the new side after the hold is released. Below −35° it stops at −35°, so no full circle. (An earlier note said moves never switch sides; that didn't hold up on 0504.)
 - **Tilt is a joint angle:** it's the lens relative to the body, not the lens relative to the ground. After a move and a release, the gimbal often keeps that joint angle instead of re-levelling.
 - **Selfie → front flips:** the camera flips itself from selfie to front when the body leans far forward (roughly past 45°), sometimes on the next move command, sometimes on its own.
 - **Portrait video:** with the screen turned vertical, the camera sends 1080×1920 video. Most apps show a centred 16:9 crop of it.

@@ -53,17 +53,22 @@ class GimbalTest(CameraTest):
         self.assertEqual(self.pantilt(), (10, -20))
         self.assertTrue(server.gimbal.hold)
 
-    def test_goto_clamps_to_the_side_the_camera_faces(self):
-        server.handle("/api/goto", {"pan": 80, "tilt": -200})   # front: pan stops at 40
-        self.assertEqual(self.pantilt(), (40, -90))
-        server.handle("/api/goto", {"pan": 300, "tilt": 0})     # selfie: pan stops at 215
-        self.assertEqual(self.pantilt()[0], 215)
+    def test_goto_clamps_to_the_camera_range(self):
+        server.handle("/api/goto", {"pan": 300, "tilt": -200})
+        self.assertEqual(self.pantilt(), (180, -90))
 
-    def test_nudge_never_switches_sides(self):
+    def test_nudge_can_swing_round_to_the_other_side(self):
         server.handle("/api/goto", {"pan": 35, "tilt": 0})
-        for _ in range(10):
+        for _ in range(4):
             server.handle("/api/nudge", {"pan": 30, "tilt": 0})
-        self.assertEqual(self.pantilt()[0], 40)
+        self.assertEqual(self.pantilt()[0], 155)
+
+    def test_flip_turns_round_and_back(self):
+        server.handle("/api/goto", {"pan": -10, "tilt": -5})
+        server.handle("/api/flip", {})
+        self.assertEqual(self.pantilt(), (170, -5))
+        server.handle("/api/flip", {})
+        self.assertEqual(self.pantilt(), (-10, -5))
 
     def test_level(self):
         server.handle("/api/goto", {"pan": 5, "tilt": -30})
@@ -85,7 +90,7 @@ class GimbalTest(CameraTest):
         stopped = self.pantilt()[0]
         time.sleep(0.3)
         self.assertAlmostEqual(self.pantilt()[0], stopped, places=2)   # lapsed: no longer moving
-        self.assertLessEqual(stopped, 40)
+        self.assertLessEqual(stopped, 180)
 
 
 class LensAndPresetTest(CameraTest):
@@ -103,12 +108,11 @@ class LensAndPresetTest(CameraTest):
         s = server.handle("/api/preset/recall", {"slot": 1})
         self.assertEqual((s["pan"], s["tilt"], s["zoom"]), (12, -8, 2.0))
 
-    def test_preset_from_the_other_side_is_refused(self):
-        server.handle("/api/goto", {"pan": 180, "tilt": 0})   # selfie
+    def test_preset_on_the_other_side_is_reached(self):
+        server.handle("/api/goto", {"pan": 170, "tilt": 0})   # selfie
         server.handle("/api/preset/save", {"slot": 2})
         server.handle("/api/goto", {"pan": 0, "tilt": 0})     # front
-        with self.assertRaisesRegex(server.CameraError, "flip the camera"):
-            server.handle("/api/preset/recall", {"slot": 2})
+        self.assertEqual(server.handle("/api/preset/recall", {"slot": 2})["pan"], 170)
 
     def test_empty_preset(self):
         with self.assertRaisesRegex(server.CameraError, "empty preset"):

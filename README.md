@@ -12,7 +12,7 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 
 | | |
 | --- | --- |
-| **Gimbal** | Press-and-hold pan/tilt, Level, and Hold/Release |
+| **Gimbal** | Press-and-hold pan/tilt, Level, Hold/Release, and turning between front and selfie |
 | **Lens** | Zoom 1–4× and roll |
 | **Presets** | Four saved views: click to recall, ⌥-click to save |
 | **Face tracking** | Follows the point between your eyes and glides there smoothly; keeps running with the menu closed |
@@ -44,8 +44,8 @@ open ~/Applications/Pocket3Bar.app
 ## Using it
 
 - **Before you start:** turn **ActiveTrack off on the camera**, or it will fight the Mac's tracking and any position you hold.
-- **Front / selfie:** switched on the camera itself. Moves stay on the side it's facing.
-- **Keep the body fairly upright:** if the camera body leans far forward (roughly past 45°), a move can flip it from selfie to front.
+- **Front / selfie:** **Turn to selfie / Turn to front** swings the gimbal round. Pan covers about −35° to 215° (the gimbal has a hard stop, so no full circle).
+- **Keep the body fairly upright:** if the camera body leans far forward (roughly past 45°), the camera can flip itself from selfie to front.
 - **Holding:** the gimbal only stays where you point it while **Holding** is on. **Release** hands framing back to the camera.
 - **Portrait:** if the Pocket 3's screen is turned vertical it sends portrait video, and most apps show only its middle strip. Tracking accounts for that, but turning the screen horizontal gives meetings the full picture.
 - **Links you can call from scripts or Shortcuts:** `open pocket3bar://show` · `open pocket3bar://track` · `open pocket3bar://track-off`

@@ -235,6 +235,7 @@ final class Model: ObservableObject {
         else { pauseTracking(); post("api/goto", ["pan": s.pan, "tilt": s.tilt]) }
     }
     func level() { pauseTracking(); post("api/level") }
+    func flip() { pauseTracking(); post("api/flip") }
     func preset(_ i: Int, save: Bool) {
         if save { post("api/preset/save", ["slot": i]) }
         else if state?.presets[String(i)] != nil { pauseTracking(); post("api/preset/recall", ["slot": i]) }
@@ -747,6 +748,11 @@ struct PanelView: View {
                     .buttonStyle(.borderedProminent)
                     Text(s.hold ? "Stays where you point it." : "Camera follows on its own.")
                         .font(.caption2).foregroundStyle(.secondary)
+                    Button(action: { m.flip() }) {
+                        Label(s.pan > 90 ? "Turn to front" : "Turn to selfie",
+                              systemImage: "arrow.triangle.2.circlepath.camera")
+                            .frame(maxWidth: .infinity)
+                    }
                     HStack {
                         Text("Step").font(.caption)
                         Slider(value: $m.speed, in: 1...10, step: 1)
@@ -898,6 +904,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.delegate = self
         panel.onCancel = { [weak self] in self?.hide() }
         updateIcon()
+        // When the camera turns on, macOS adds its green indicator to the menu bar and the
+        // icons shift; keep the open menu under ours.
+        if let bw = item.button?.window {
+            NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: bw, queue: .main) {
+                [weak self] _ in if let self, self.panel.isVisible { self.place() }
+            }
+        }
     }
 
     func applicationWillTerminate(_ n: Notification) {

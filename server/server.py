@@ -31,10 +31,10 @@ PORT = int(os.environ.get("PORT", "8765"))
 CT, XU = 1, 6                    # camera terminal / extension unit entity ids
 ZOOM, PANTILT, ROLL = 11, 13, 15  # UVC selectors
 ARCSEC = 3600
-# Measured on the Pocket 3: USB moves stay on whichever side the camera faces, within
-# these pan limits. (Moves can flip selfie to front if the camera body itself is
-# leaning far forward; gimbal tilt alone, down to -90, is fine.)
-PAN_LIMITS = {"front": (-35, 40), "selfie": (145, 215)}
+# Pan covers the whole range the camera reports (-35 to 215 on firmware 0504), so one
+# move can swing between front (about 0) and selfie (about 180).
+DRIFT_LIMIT = 60      # deg: farther than this from the target, after DRIFT_GRACE...
+DRIFT_GRACE = 3.0     # s: ...means the camera was turned by hand; stop holding
 GLIDE_TIMEOUT = 0.5   # s: a glide speed lapses (eases to a stop) if the page stops renewing it
 GLIDE_EASE = 0.25     # s: time constant for easing between speeds
 
@@ -135,6 +135,7 @@ class Gimbal:
         self.firmware = None
         self.warning = None   # set when the camera differs from the tested one
         self.target = None   # (pan, tilt) degrees, or None when released
+        self.target_time = 0.0
         self.hold = False
         # Glide mode (face tracking): the page sends a speed; the loop eases toward it
         # and moves the target a little on every tick instead of jumping.
@@ -156,12 +157,11 @@ class Gimbal:
     def _send(self, pan, tilt):
         set_ctrl(PANTILT, struct.pack("<ii", round(pan * ARCSEC), round(tilt * ARCSEC)))
 
-    def goto(self, pan, tilt, facing=None):
+    def goto(self, pan, tilt):
         self.ensure()
-        facing = facing or ("selfie" if pan > 90 else "front")
-        pan = clamp(pan, *PAN_LIMITS[facing])
+        pan = clamp(pan, *self.ranges["pan"])
         tilt = clamp(tilt, *self.ranges["tilt"])
-        self.target = (pan, tilt)
+        self.target, self.target_time = (pan, tilt), time.time()
         self.cmd_vel = self.vel = (0.0, 0.0)   # a direct move cancels any glide
         self.hold = True
         self._send(pan, tilt)
@@ -169,15 +169,19 @@ class Gimbal:
 
     def nudge(self, dpan, dtilt):
         base = self.target or self.position()
-        # stay on the side the camera is already facing
-        return self.goto(base[0] + dpan, base[1] + dtilt, "selfie" if base[0] > 90 else "front")
+        return self.goto(base[0] + dpan, base[1] + dtilt)
+
+    def flip(self):
+        """Turn round: front to selfie or back, keeping the tilt."""
+        pan, tilt = self.target or self.position()
+        return self.goto(pan + 180 if pan <= 90 else pan - 180, tilt)
 
     def glide(self, vpan, vtilt):
         """Set a pan/tilt speed in deg/s; it lapses if not renewed within GLIDE_TIMEOUT."""
         if self.target is None:
             self.ensure()
             p, t = self.position()
-            self.target = (p, t)
+            self.target, self.target_time = (p, t), time.time()
             self.hold = True
         self.cmd_vel = (vpan, vtilt)
         self.vel_time = time.time()
@@ -196,11 +200,11 @@ class Gimbal:
             gliding = False
             if self.hold and self.target:
                 try:
-                    # If the camera was flipped by hand (front <-> selfie), stop holding
-                    # the old side or we'd drag it back.
-                    if now - last_check > 1.0:
+                    # If the camera was turned by hand (say front <-> selfie on the camera),
+                    # stop holding, or we'd drag it back. Moves get time to arrive first.
+                    if now - last_check > 1.0 and now - self.target_time > DRIFT_GRACE:
                         last_check = now
-                        if (self.position()[0] > 90) != (self.target[0] > 90):
+                        if abs(self.position()[0] - self.target[0]) > DRIFT_LIMIT:
                             self.release()
                             continue
                     cmd = self.cmd_vel if now - self.vel_time < GLIDE_TIMEOUT else (0.0, 0.0)
@@ -208,8 +212,7 @@ class Gimbal:
                     v = tuple(o + (c - o) * a for o, c in zip(self.vel, cmd))
                     self.vel = tuple(0.0 if abs(x) < 0.05 else x for x in v)
                     if self.vel != (0.0, 0.0) and self.target:
-                        side = "selfie" if self.target[0] > 90 else "front"
-                        self.target = (clamp(self.target[0] + self.vel[0] * dt, *PAN_LIMITS[side]),
+                        self.target = (clamp(self.target[0] + self.vel[0] * dt, *self.ranges["pan"]),
                                        clamp(self.target[1] + self.vel[1] * dt, *self.ranges["tilt"]))
                         gliding = True
                     if self.target:
@@ -274,7 +277,9 @@ def handle(path, body):
         gimbal.release()
     elif path == "/api/level":
         cur = gimbal.target or gimbal.position()
-        gimbal.goto(cur[0], 0, "selfie" if cur[0] > 90 else "front")
+        gimbal.goto(cur[0], 0)
+    elif path == "/api/flip":
+        gimbal.flip()
     elif path == "/api/zoom":
         gimbal.ensure()
         z = clamp(float(body["zoom"]), *gimbal.ranges["zoom"])
@@ -294,10 +299,6 @@ def handle(path, body):
         p = load_presets().get(str(body["slot"]))
         if not p:
             raise CameraError("empty preset")
-        cur = gimbal.target or gimbal.position()
-        if (p["pan"] > 90) != (cur[0] > 90):
-            raise CameraError("that preset was saved while " + ("selfie" if p["pan"] > 90 else "front-facing")
-                              + "; flip the camera to that side first")
         set_ctrl(ZOOM, struct.pack("<H", round(p["zoom"] * 100)))
         set_ctrl(ROLL, struct.pack("<h", int(p["roll"])))
         gimbal.goto(p["pan"], p["tilt"])
