@@ -882,6 +882,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 if !self.session.isRunning {
                     self.frames = 0
                     self.startedAt = CACurrentMediaTime()
+                    // A hand already in view when the camera starts (on the mouse, resting) must not
+                    // count as a raised hand: the gesture arms only after no hand has been seen.
+                    self.palmArmed = false; self.palmSince = nil; self.palmAt = nil; self.palmMiss = 0
                     self.session.startRunning()
                     debugLog("session started, running=\(self.session.isRunning)")
                     self.queue.asyncAfter(deadline: .now() + 3) { self.checkFlowing() }
@@ -1343,7 +1346,8 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if gestures && palmArmed && now - since >= PALM_HOLD && now - lastPalm > 3 {
                 palmArmed = false
                 lastPalm = now
-                debugLog("open hand: switching Follow me")
+                debugLog(String(format: "open hand: switching Follow me (wrist %.2f,%.2f, %d hand(s), face %@, %.1fs after start)",
+                                at.x, at.y, checks.count, ref == nil ? "no" : "yes", now - startedAt))
                 onPalm?()
             }
         } else {
