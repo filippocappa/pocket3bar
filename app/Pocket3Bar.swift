@@ -119,6 +119,7 @@ final class Model: ObservableObject {
     /// moment passes), so it doesn't jump back to the old reading and then forward again.
     var zoomSettleBy: CFTimeInterval?, rollSettleBy: CFTimeInterval?
     func letGo(zoom: Bool) {
+        if zoom { tracker.resetSize() }
         if zoom { zoomSettleBy = CACurrentMediaTime() + 2.5 } else { rollSettleBy = CACurrentMediaTime() + 2.5 }
     }
     private func settleDrafts(_ s: CamState) {
@@ -334,6 +335,7 @@ final class Model: ObservableObject {
         tracker.model = self
         tracker.pace = pace
         tracker.eyeLine = eyeLine
+        tracker.keepSize = keepSize
         tracker.gestures = gesturesOn
         tracker.onPalm = { [weak self] in Task { @MainActor in self?.onGesture?() } }
         _ = tracker.previewLayer
@@ -441,6 +443,7 @@ final class Model: ObservableObject {
     }
 
     func setFraming(_ f: Framing) {
+        forgetAway()
         switch f {
         case .follow:
             setTracking(.on)
@@ -457,11 +460,64 @@ final class Model: ObservableObject {
     /// Pointing the camera by hand ends Follow me; the camera then holds the new shot.
     func pauseTracking() { if trackMode != .off { setTracking(.off) } }
 
+    /// Click to point: turn so the spot (x, y) of the 16:9 picture (0–1, top-left origin)
+    /// ends up in the middle.
+    func point(at x: Double, _ y: Double) {
+        guard let s = state else { return }
+        let t = Lens.picture(portrait: tracker.portraitVideo), z = max(1, s.zoom)
+        let dp = atan((x - 0.5) * 2 * t.x / z) * 180 / .pi * tracker.panDirection
+        let dt = atan((y - 0.5) * 2 * t.y / z) * 180 / .pi
+        let from = (s.target?[0] ?? s.pan, s.target?[1] ?? s.tilt)
+        debugLog(String(format: "click to point at %.2f, %.2f: pan %+.1f°, tilt %+.1f°", x, y, dp, -dt))
+        lookAt(pan: from.0 + dp, tilt: from.1 - dt)
+    }
+    /// Point the camera at (pan, tilt), degrees, and hold it there.
+    func lookAt(pan: Double, tilt: Double) {
+        guard let r = state?.ranges else { return }
+        forgetAway()
+        pauseTracking()
+        start("point")
+        post("api/goto", ["pan": min(r.pan[1], max(r.pan[0], pan)), "tilt": min(r.tilt[1], max(r.tilt[0], tilt))])
+    }
+
+    /// Turn away: the camera looks at the ceiling (a quick break on a call); again to come
+    /// back to the same shot, zoom and Follow me.
+    @Published var turnedAway = false { didSet { onIconChange?() } }
+    private var beforeAway: (pan: Double, tilt: Double, zoom: Double, following: Bool, holding: Bool)?
+    func privacy() {
+        guard let s = state else { return }
+        if let b = beforeAway {
+            beforeAway = nil; turnedAway = false
+            Task { @MainActor in
+                await run("api/goto", ["pan": b.pan, "tilt": b.tilt])
+                if abs(b.zoom - s.zoom) > 0.05 { await run("api/zoom", ["zoom": b.zoom]) }
+                if b.following { setTracking(.on) } else if !b.holding { await run("api/release") }
+            }
+            debugLog("turned back")
+        } else {
+            beforeAway = (s.target?[0] ?? s.pan, s.target?[1] ?? s.tilt, s.zoom, trackMode == .on, s.hold)
+            turnedAway = true
+            pauseTracking()
+            start("point")
+            post("api/goto", ["pan": s.target?[0] ?? s.pan, "tilt": min(70, s.ranges.tilt[1])])
+            debugLog("turned away")
+        }
+    }
+    /// Pointing the camera some other way while turned away: forget the way back.
+    func forgetAway() { if beforeAway != nil { beforeAway = nil; turnedAway = false } }
+
+    /// Keep my size: while following, zoom slowly so your face stays the size it was when
+    /// Follow me started (or when you last set the zoom yourself).
+    @Published var keepSize = UserDefaults.standard.bool(forKey: "keepSize") {
+        didSet { tracker.keepSize = keepSize; UserDefaults.standard.set(keepSize, forKey: "keepSize") }
+    }
+
     /// Joystick: (x, y) in -1...1, right and up positive. Sends a pan/tilt speed, renewed
     /// while the stick is held (the server eases it and stops it if it isn't renewed).
     private var joy: (x: Double, y: Double)?
     func joystick(_ x: Double, _ y: Double) {
         if joy == nil {
+            forgetAway()
             pauseTracking()
             // .common: a default-mode timer doesn't fire while the mouse button is down.
             let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in Task { @MainActor in self?.sendJoy() } }
@@ -530,6 +586,7 @@ final class Model: ObservableObject {
         let from = zoomAsked.flatMap { now - $0.at < 2 ? $0.z : nil } ?? s.zoom
         let z = min(s.ranges.zoom[1], max(s.ranges.zoom[0], ((from + by) * 10).rounded() / 10))
         zoomAsked = (z, now)
+        tracker.resetSize()
         post("api/zoom", ["zoom": z])
         return z
     }
@@ -542,14 +599,14 @@ final class Model: ObservableObject {
     var onHotkeysChange: (() -> Void)?
 
     /// Straight ahead, camera level, horizon at the setting Find the horizon found.
-    func recentre() { start("level"); pauseTracking(); post("api/recentre", ["roll": levelRoll]) }
+    func recentre() { forgetAway(); start("level"); pauseTracking(); post("api/recentre", ["roll": levelRoll]) }
     /// Double-click on the joystick, like on the Pocket itself. Waits a moment so the
     /// joystick's last glide reaches the server before the move.
     func joystickDoubleTap() {
         start("level")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.recentre() }
     }
-    func flip() { start("flip"); pauseTracking(); post("api/flip") }
+    func flip() { forgetAway(); start("flip"); pauseTracking(); post("api/flip") }
 
     /// Mark a tile action as under way; `arrived` clears it once the camera gets there.
     private func start(_ action: String) { busy = action; busySince = CACurrentMediaTime() }
@@ -573,7 +630,7 @@ final class Model: ObservableObject {
     }
     func preset(_ i: Int, save: Bool) {
         if save { saveShot(i) }
-        else if state?.presets[String(i)] != nil { pauseTracking(); post("api/preset/recall", ["slot": i]) }
+        else if state?.presets[String(i)] != nil { forgetAway(); tracker.resetSize(); pauseTracking(); post("api/preset/recall", ["slot": i]) }
     }
     func deletePreset(_ i: Int) { post("api/preset/delete", ["slot": i]) }
 
@@ -656,6 +713,7 @@ struct TrackDebug {
     var looks = 0.0, faceMs = 0.0, bodyMs: Double?, handMs: Double?
     var horizon: Double?   // degrees, Vision's guess; positive = rises to the right
     var edges: [Edge] = [], lean: Double?, leanCount = 0, edgeMs: Double?   // from vertical edges
+    var size: String?   // keep my size
 }
 
 final class DebugFeed: ObservableObject {
@@ -778,7 +836,18 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var onProblem: ((String?) -> Void)?    // nil = video is flowing
 
     // shared with the capture queue
-    var mode: TrackMode = .off
+    var mode: TrackMode = .off { didSet { if mode != oldValue { resetSize() } } }
+    /// Portrait video from the Pocket 3 (its screen turned vertical), for click to point.
+    private(set) var portraitVideo = true
+    /// +1 if pan+ moves the picture's content left (turns right), -1 if it turned out flipped.
+    var panDirection: Double { panSign }
+    // Keep my size: the face height (fraction of the picture) to keep, and the zoom it asks.
+    var keepSize = false
+    private var sizeTarget: Double?, sizeFrom = 0.0, sizing = false, sizeOff: Double?, lastSizeAsk = 0.0
+    /// Take the face size afresh in a moment (Follow me started, or someone set the zoom).
+    func resetSize() {
+        queue.async { self.sizeTarget = nil; self.sizing = false; self.sizeOff = nil; self.sizeFrom = CACurrentMediaTime() + 1.5 }
+    }
     var pace: Double = 3
     var zoom: Double = 1
 
@@ -1067,6 +1136,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let hv = aspect < wide ? aspect / wide : 1, wv = aspect > wide ? wide / aspect : 1
         let top = (1 - hv) / 2, left = (1 - wv) / 2
         let portrait = bh > bw
+        portraitVideo = portrait
         spanX = (portrait ? 53.0 : 95.0) * wv
         spanY = (portrait ? 95.0 : 53.0) * hv
         let shape = "\(Int(bw))x\(Int(bh))"
@@ -1168,6 +1238,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if let e = eyes {
                 search = nil
                 checkDirection(now); step(now, aim: e, face: true, fresh: seen != nil)
+                if seen != nil { keepMySize(now) }
                 state = seen != nil ? "Following your face" : "Face missed for a moment: keeping on"
             } else if let b = body {
                 search = nil
@@ -1389,6 +1460,32 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if vpan != 0 { lastVpan = vpan }
         sent = (vpan, vtilt)
         API.send("api/glide", ["pan": vpan, "tilt": vtilt, "ease": EASE]) { [weak self] in self?.queue.async { self?.busy = false } }
+    }
+
+    /// Keep my size: if the face has been more than 15% bigger or smaller than its size when
+    /// Follow me started for a second, zoom towards it in small steps (0.1× every half second,
+    /// 1–2.5×) until it's within 5%. Slow on purpose: a zoom that chases every lean is
+    /// tiring to watch.
+    private func keepMySize(_ now: Double) {
+        guard keepSize, let f = face, now >= sizeFrom else { return }
+        let h = Double(f.height)
+        guard let target = sizeTarget else { sizeTarget = h; return }
+        let want = min(2.5, max(1, zoom * target / h))
+        let off = abs(want - zoom) / zoom
+        if debugOn { dbg.size = String(format: "face %.2f, keeping %.2f%@", h, target, sizing ? String(format: ", zooming to %.1f×", want) : "") }
+        if sizing ? off < 0.05 : off < 0.15 { sizing = false; sizeOff = nil; return }
+        if !sizing {
+            if sizeOff == nil { sizeOff = now }
+            guard now - sizeOff! >= 1 else { return }
+            sizing = true
+            debugLog(String(format: "keep my size: face %.2f, wanted %.2f: zoom %.1f× → %.1f×", h, target, zoom, want))
+        }
+        guard now - lastSizeAsk >= 0.5 else { return }
+        lastSizeAsk = now
+        let next = ((zoom + max(-0.1, min(0.1, want - zoom))) * 100).rounded() / 100
+        guard abs(next - zoom) >= 0.01 else { sizing = false; return }
+        zoom = next   // until the camera reports it
+        API.send("api/zoom", ["zoom": next])
     }
 
     private func searchStep(_ now: Double, _ vpan: Double) {
@@ -1620,6 +1717,7 @@ struct PanelView: View {
                 if m.previewOn || m.trackMode != .off { preview }
                 framing
                 tiles(s)
+                awayRow
                 controls(s)
                 savedShots(s)
             } else {
@@ -1687,6 +1785,9 @@ struct PanelView: View {
             .padding(8)
         }
         .frame(width: 296, height: 166)   // 16:9; the menu gives flexible views no height
+        .contentShape(Rectangle())
+        .onTapGesture(coordinateSpace: .local) { p in m.point(at: p.x / 296, p.y / 166) }
+        .help("Click to point the camera there")
         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
@@ -1736,6 +1837,25 @@ struct PanelView: View {
                        symbol: "scope",
                        working: m.busy == "level", workingText: "Straightening…") { m.recentre() }
         }
+    }
+
+    /// Turn away for a moment (the camera looks at the ceiling), and back.
+    var awayRow: some View {
+        Button { m.privacy() } label: {
+            HStack(spacing: 8) {
+                Image(systemName: m.turnedAway ? "eye" : "eye.slash").font(.system(size: 11, weight: .semibold)).frame(width: 16)
+                Text(m.turnedAway ? "Turned away · click to turn back" : "Turn away for a moment")
+                    .font(.system(size: 12, weight: m.turnedAway ? .semibold : .regular))
+                Spacer(minLength: 0)
+                Text("⌃⌥H").font(.system(size: 11)).foregroundStyle(m.turnedAway ? Color.white.opacity(0.8) : Color.secondary)
+            }
+            .foregroundStyle(m.turnedAway ? Color.white : Color.primary)
+            .padding(.horizontal, 10).frame(height: 30)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(m.turnedAway ? Color.accentColor : Color.primary.opacity(0.06)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     func controls(_ s: CamState) -> some View {
@@ -1977,6 +2097,9 @@ struct SettingsPage: View {
                     ends("Eye line", $m.eyeLine, 0.33...0.50, "Higher", "Middle",
                          "Where Follow me keeps your eyes in the picture. Higher is the classic portrait look; towards the middle is easier to stay in.",
                          step: 0.01)
+                    toggle("Keep my size", $m.keepSize)
+                    Text("While following, zooms slowly so your face stays the size it was when Follow me started, when you lean back or come closer. Setting the zoom yourself sets the new size.")
+                        .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Button("See what Follow me sees…") { m.onOpenDebug?() }.controlSize(.small)
                 }
             }
@@ -2174,6 +2297,7 @@ enum Shortcuts {
         ("⌃⌥ T", "Follow me on, off"),
         ("⌃⌥ L", "Level"),
         ("⌃⌥ F", "Turn round"),
+        ("⌃⌥ H", "Turn away, and back"),
         ("⌃⌥ P", "Open this menu"),
     ]
 }
@@ -2239,6 +2363,9 @@ struct DebugView: View {
                         .frame(width: w, height: h)
                 }
                 .frame(width: w, height: h)
+                .contentShape(Rectangle())
+                .onTapGesture(coordinateSpace: .local) { p in m.point(at: p.x / w, p.y / h) }
+                .help("Click to point the camera there")
                 .frame(width: g.size.width, height: g.size.height)
             }
             .background(Color.black)
@@ -2367,6 +2494,7 @@ struct DebugView: View {
                     row("speed sent", String(format: "pan %.1f°/s  tilt %.1f°/s", d.vpan, d.vtilt))
                     row("looks", String(format: "%.0f a second, %.0f ms each", d.looks, d.faceMs))
                     if let b = d.bodyMs { row("body look", String(format: "%.0f ms, %d found", b, d.bodies.count)) }
+                    row("keep my size", m.keepSize ? (d.size ?? "waiting for Follow me") : "off (Settings)")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Hand gesture").font(.system(size: 11, weight: .semibold))
@@ -2455,7 +2583,16 @@ final class Room: ObservableObject {
 
 /// The camera's view across the whole frame's width: a 10° pan moves the picture by 145 of its
 /// 1219 pixels (measured), so about 72°.
-enum Lens { static let halfWidth = tan(36 * Double.pi / 180) }
+enum Lens {
+    static let halfWidth = tan(36 * Double.pi / 180)
+    /// tan of half the 16:9 picture's width and height at 1×. In portrait video the picture is
+    /// the frame's full width; in landscape the frame is the picture (assumed: its long side
+    /// sees as far as the portrait frame's long side).
+    static func picture(portrait: Bool) -> (x: Double, y: Double) {
+        let x = portrait ? halfWidth : halfWidth * 16 / 9
+        return (x, x * 9 / 16)
+    }
+}
 
 /// Depth Anything V2 (small, Apple's Core ML build): how near each pixel is compared with the
 /// rest of the picture. Not shipped with the app; downloaded once (18 MB) when the 3D view is
@@ -2672,15 +2809,29 @@ enum Depth {
 /// middle strip, with the straight edges it found (magenta: vertical).
 struct RoomMap: View {
     let stops: [ScanStop]
+    var onPoint: ((_ pan: Double, _ tilt: Double) -> Void)?
+    /// Where things go: degrees of pan across, each view as wide as the frame sees.
+    struct Layout {
+        let fov: Double, lo: Double, hi: Double, aspect: Double, k: Double, x0: Double, top: Double
+        init?(_ stops: [ScanStop], _ size: CGSize) {
+            guard let first = stops.first, let last = stops.last else { return nil }
+            fov = 2 * atan(Lens.halfWidth) * 180 / .pi
+            lo = first.pan - fov / 2; hi = last.pan + fov / 2
+            aspect = Double(first.image.height) / Double(first.image.width)
+            k = min(size.width / (hi - lo), size.height / (fov * aspect))   // points per degree
+            x0 = (size.width - (hi - lo) * k) / 2; top = (size.height - fov * aspect * k) / 2
+        }
+        /// The pan and tilt that look at a point of the map.
+        func aim(_ p: CGPoint, tilt0: Double) -> (Double, Double) {
+            let v = (p.y - top) / (fov * aspect * k)
+            return (lo + (p.x - x0) / k, tilt0 - atan((v - 0.5) * 2 * Lens.halfWidth * aspect) * 180 / .pi)
+        }
+    }
     var body: some View {
         GeometryReader { g in
             Canvas { c, size in
-                guard let first = stops.first, let last = stops.last else { return }
-                let fov = 2 * atan(Lens.halfWidth) * 180 / .pi
-                let lo = first.pan - fov / 2, hi = last.pan + fov / 2
-                let aspect = Double(first.image.height) / Double(first.image.width)
-                let k = min(size.width / (hi - lo), size.height / (fov * aspect))   // points per degree
-                let x0 = (size.width - (hi - lo) * k) / 2, top = (size.height - fov * aspect * k) / 2
+                guard let L = Layout(stops, size) else { return }
+                let (fov, lo, hi, aspect, k, x0, top) = (L.fov, L.lo, L.hi, L.aspect, L.k, L.x0, L.top)
                 for (i, s) in stops.enumerated() {
                     // This view's share: halfway to its neighbours (all of the outer side at the ends).
                     let left = i == 0 ? lo : (stops[i - 1].pan + s.pan) / 2
@@ -2702,6 +2853,13 @@ struct RoomMap: View {
                 }
             }
             .frame(width: g.size.width, height: g.size.height)
+            .contentShape(Rectangle())
+            .onTapGesture(coordinateSpace: .local) { p in
+                guard let L = Layout(stops, g.size) else { return }
+                let a = L.aim(p, tilt0: stops.first?.tilt ?? 0)
+                onPoint?(a.0, a.1)
+            }
+            .help("Click to point the camera there")
         }
     }
 }
@@ -2796,7 +2954,7 @@ struct RoomView: View {
                 } else if room.stops.isEmpty {
                     Text("Nothing scanned yet.").foregroundStyle(.white.opacity(0.7))
                 } else {
-                    RoomMap(stops: room.stops)
+                    RoomMap(stops: room.stops) { pan, tilt in m.lookAt(pan: pan, tilt: tilt) }
                 }
             }
         }
@@ -2883,13 +3041,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         MainActor.assumeIsolated {
             let name: String
             if model.state == nil || model.error != nil { name = "video.slash" }
+            else if model.turnedAway { name = "eye.slash" }
             else if model.trackMode == .on { name = "person.crop.square.badge.video" }
             else { name = "video" }
             let img = NSImage(systemSymbolName: name, accessibilityDescription: "Pocket 3")
                 ?? NSImage(systemSymbolName: "video", accessibilityDescription: "Pocket 3")
             img?.isTemplate = true
             item?.button?.image = img
-            item?.button?.toolTip = model.trackMode == .on ? "Pocket 3 · tracking" : "Pocket 3"
+            item?.button?.toolTip = model.turnedAway ? "Pocket 3 · turned away" : model.trackMode == .on ? "Pocket 3 · tracking" : "Pocket 3"
         }
     }
 
@@ -3018,6 +3177,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 else { m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video") }
             case ("level", _): m.recentre(); say("Level", "scope")
             case ("flip", _): m.flip(); say("Turning round", "arrow.triangle.2.circlepath")
+            case ("privacy", _), ("away", _):
+                m.privacy(); say(m.turnedAway ? "Turned away" : "Turned back", m.turnedAway ? "eye.slash" : "eye")
             case ("shot", let n?):
                 guard let i = Int(n), (1...4).contains(i) else { return }
                 if m.state?.presets[n] != nil { m.preset(i, save: false); say("Shot \(i)", "rectangle.on.rectangle") }
@@ -3060,6 +3221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             keys.append(.init(code: kVK_ANSI_T, mods: co, name: "⌃⌥T", down: act("toggle-follow")))
             keys.append(.init(code: kVK_ANSI_L, mods: co, name: "⌃⌥L", down: act("level")))
             keys.append(.init(code: kVK_ANSI_F, mods: co, name: "⌃⌥F", down: act("flip")))
+            keys.append(.init(code: kVK_ANSI_H, mods: co, name: "⌃⌥H", down: act("privacy")))
             keys.append(.init(code: kVK_ANSI_P, mods: co, name: "⌃⌥P", down: { [weak self] in DispatchQueue.main.async { self?.toggle() } }))
             keys.append(.init(code: kVK_UpArrow, mods: cos, name: "⌃⌥⇧↑", down: act("zoom/in")))
             keys.append(.init(code: kVK_DownArrow, mods: cos, name: "⌃⌥⇧↓", down: act("zoom/out")))
