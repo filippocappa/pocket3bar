@@ -2643,7 +2643,11 @@ struct DebugView: View {
             }
             c.stroke(other, with: .color(.white.opacity(0.35)), lineWidth: 1)
             c.stroke(vert, with: .color(Color(red: 1, green: 0.25, blue: 0.85)), lineWidth: 2)
-            // A true vertical turned by the measured tilt, through the middle.
+            // Straight up in the picture, to hold the room's vertical against.
+            var up = Path()
+            up.move(to: CGPoint(x: s.width / 2, y: s.height * 0.05)); up.addLine(to: CGPoint(x: s.width / 2, y: s.height * 0.95))
+            c.stroke(up, with: .color(.white.opacity(0.85)), lineWidth: 1.5)
+            // The room's true vertical (the vertical edges, averaged), through the middle.
             if let t = d.lean {
                 let a = t * .pi / 180, r = s.height * 0.45, cx = s.width / 2, cy = s.height / 2
                 var l = Path()
@@ -2824,7 +2828,7 @@ struct DebugView: View {
                     if let r = m.levelResult {
                         Text(r).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text("Magenta lines are the vertical edges it found (door frames, furniture, corners), and the dashed magenta line is a true vertical as the camera sees it. Vertical edges stay vertical wherever the camera points, unlike horizontal ones, which slant with perspective. Cyan: Vision's own horizon guess, for comparison. Find the horizon zooms out, looks ahead and a little either side with the camera level, and straightens the horizon until it's within half a degree. Re-centre points straight ahead and goes back to that setting; Reset to 0° forgets it; Use this as level keeps the current setting instead (also by right-clicking Tilt horizon in the menu).")
+                    Text("Magenta lines are the vertical edges it found (door frames, furniture, corners). The dashed magenta line is their average: the room's real vertical. The white line is straight up in the picture. If the two overlap, the picture is level; the gap between them is how far it's turned. Only vertical edges are used: horizontal ones (ceiling beams, shelves, the bed) slant with perspective wherever the camera points, so judging by them misleads. Cyan: Vision's own horizon guess, for comparison. Find the horizon zooms out, looks ahead and a little either side with the camera level, and straightens the horizon until it's within half a degree. Re-centre points straight ahead and goes back to that setting; Reset to 0° forgets it; Use this as level keeps the current setting instead (also by right-clicking Tilt horizon in the menu).")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
     }
