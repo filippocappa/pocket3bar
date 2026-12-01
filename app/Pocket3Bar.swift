@@ -7,6 +7,7 @@
 
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
 import Vision
@@ -301,6 +302,58 @@ final class Model: ObservableObject {
         API.send("api/glide", ["pan": 0, "tilt": 0])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.refresh() }
     }
+
+    /// Arrow-key movement from the global shortcuts: the keys push the joystick; it stops
+    /// as soon as no arrow is physically held (checked, because a release can go unseen
+    /// when ⌃ or ⌥ is let go first).
+    private var arrows = Set<UInt16>(), arrowTimer: Timer?
+    func arrowDown(_ code: UInt16) {
+        arrows.insert(code)
+        arrowMove()
+        guard arrowTimer == nil else { return }
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in Task { @MainActor in self?.arrowMove() } }
+        RunLoop.main.add(t, forMode: .common)
+        arrowTimer = t
+    }
+    private func arrowMove() {
+        arrows = arrows.filter { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) }
+        var x = 0.0, y = 0.0
+        for a in arrows {
+            switch Int(a) {
+            case kVK_LeftArrow: x -= 1
+            case kVK_RightArrow: x += 1
+            case kVK_UpArrow: y += 1
+            case kVK_DownArrow: y -= 1
+            default: break
+            }
+        }
+        if x == 0 && y == 0 {
+            arrowTimer?.invalidate(); arrowTimer = nil
+            if joy != nil { joystickEnd() }
+            return
+        }
+        let d = hypot(x, y) / 0.8    // 80% of a full push: quick, but still easy to stop on a shot
+        joystick(x / d, y / d)
+    }
+
+    /// Zoom in or out a step from the shortcuts or a link; returns the new zoom.
+    private var zoomAsked: (z: Double, at: Double)?
+    @discardableResult func zoomStep(_ by: Double) -> Double? {
+        guard let s = state else { return nil }
+        let now = CACurrentMediaTime()
+        let from = zoomAsked.flatMap { now - $0.at < 2 ? $0.z : nil } ?? s.zoom
+        let z = min(s.ranges.zoom[1], max(s.ranges.zoom[0], ((from + by) * 10).rounded() / 10))
+        zoomAsked = (z, now)
+        post("api/zoom", ["zoom": z])
+        return z
+    }
+
+    /// Global keyboard shortcuts (⌃⌥ …), on unless turned off in Settings.
+    @Published var hotkeysOn = UserDefaults.standard.object(forKey: "hotkeys") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(hotkeysOn, forKey: "hotkeys"); onHotkeysChange?() }
+    }
+    @Published var hotkeysTaken: [String] = []    // shortcuts another app already uses
+    var onHotkeysChange: (() -> Void)?
 
     func recentre() { start("level"); pauseTracking(); post("api/recentre") }
     /// Double-click on the joystick, like on the Pocket itself. Waits a moment so the
@@ -1155,6 +1208,29 @@ struct SettingsPage: View {
                 }
             }
             card {
+                VStack(alignment: .leading, spacing: 8) {
+                    toggle("Keyboard shortcuts everywhere", $m.hotkeysOn)
+                    if m.hotkeysOn {
+                        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
+                            ForEach(Shortcuts.help, id: \.0) { keys, what in
+                                GridRow {
+                                    Text(keys).font(.system(size: 11, weight: .medium)).monospacedDigit()
+                                    Text(what).font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        if !m.hotkeysTaken.isEmpty {
+                            Text("Already used by another app: " + m.hotkeysTaken.joined(separator: ", "))
+                                .font(.system(size: 10)).foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Text("Links like pocket3bar://shot/1 do the same from the Shortcuts app or a Stream Deck.")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            card {
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Web panel").font(.system(size: 12, weight: .semibold))
@@ -1257,12 +1333,121 @@ final class MenuPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) { onCancel?() }   // Esc closes it
 }
 
+// MARK: - Global shortcuts, links and the on-screen confirmation
+
+/// System-wide hotkeys through Carbon's RegisterEventHotKey, which needs no Accessibility
+/// permission. Each key fires on press and, for the arrows, on release.
+final class HotKeys {
+    struct Key { let code: Int; let mods: Int; let name: String; let down: () -> Void }
+    static var current: HotKeys?
+    private var keys: [UInt32: Key] = [:]
+    private var refs: [EventHotKeyRef] = []
+    private var handler: EventHandlerRef?
+    private(set) var taken: [String] = []
+
+    init(_ list: [Key]) {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, ev, _ in
+            var id = EventHotKeyID()
+            GetEventParameter(ev, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            HotKeys.current?.keys[id.id]?.down()
+            return noErr
+        }, 1, &spec, nil, &handler)
+        for (i, k) in list.enumerated() {
+            var ref: EventHotKeyRef?
+            let id = EventHotKeyID(signature: OSType(0x50335342), id: UInt32(i + 1))   // 'P3SB'
+            if RegisterEventHotKey(UInt32(k.code), UInt32(k.mods), id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref {
+                refs.append(ref); keys[UInt32(i + 1)] = k
+            } else if !taken.contains(k.name) { taken.append(k.name) }
+        }
+        HotKeys.current = self
+    }
+
+    func remove() {
+        refs.forEach { UnregisterEventHotKey($0) }
+        refs = []; keys = [:]
+        if let handler { RemoveEventHandler(handler) }
+        handler = nil
+        if HotKeys.current === self { HotKeys.current = nil }
+    }
+}
+
+enum Shortcuts {
+    static let ctrlOpt = controlKey | optionKey
+    /// Shown in Settings.
+    static let help: [(String, String)] = [
+        ("⌃⌥ ← ↑ ↓ →", "Point the camera (hold)"),
+        ("⌃⌥⇧ ↑ ↓", "Zoom in, out"),
+        ("⌃⌥ 1–4", "Go to a saved shot"),
+        ("⌃⌥⇧ 1–4", "Save the shot"),
+        ("⌃⌥ T", "Follow me on, off"),
+        ("⌃⌥ L", "Level"),
+        ("⌃⌥ F", "Turn round"),
+        ("⌃⌥ P", "Open this menu"),
+    ]
+}
+
+/// A small pill under the menu bar icon confirming what a shortcut, link or gesture did,
+/// since the menu is usually closed then. It ignores the mouse and fades by itself.
+final class HUD {   // main thread only
+    private var panel: NSPanel?
+    private var fade: DispatchWorkItem?
+
+    func show(_ text: String, symbol: String, below icon: NSRect?) {
+        let view = NSHostingView(rootView: HUDView(text: text, symbol: symbol))
+        let size = view.fittingSize
+        let p = panel ?? {
+            let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+            p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true
+            p.level = .statusBar; p.ignoresMouseEvents = true
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            return p
+        }()
+        panel = p
+        p.contentView = view
+        // Show it on the screen being worked on (the one with the active window). Every
+        // display's menu bar has the icon at the same distance from its right edge.
+        let screen = NSScreen.main ?? NSScreen.screens[0]
+        let vf = screen.visibleFrame
+        let iconScreen = icon.flatMap { i in NSScreen.screens.first { $0.frame.intersects(i) } }
+        let midX = icon.flatMap { i in iconScreen.map { vf.maxX - ($0.frame.maxX - i.midX) } } ?? vf.midX
+        let x = min(max(midX - size.width / 2, vf.minX + 8), vf.maxX - size.width - 8)
+        p.setFrame(NSRect(x: x, y: vf.maxY - size.height - 8, width: size.width, height: size.height), display: true)
+        p.alphaValue = 1
+        p.orderFrontRegardless()
+        fade?.cancel()
+        let w = DispatchWorkItem { [weak p] in
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.35; p?.animator().alphaValue = 0 }) { p?.orderOut(nil) }
+        }
+        fade = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: w)
+    }
+}
+
+struct HUDView: View {
+    let text: String, symbol: String
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+            Text(text).font(.system(size: 13, weight: .medium)).lineLimit(1)
+        }
+        .fixedSize()
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+        .padding(1)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var item: NSStatusItem!
     var panel: MenuPanel!
     var hosting: SizingHostingView<PanelView>!
     var lastHide = 0.0
     var model: Model!
+    var hotkeys: HotKeys?
+    let hud = HUD()
 
     func applicationWillFinishLaunching(_ n: Notification) {
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleURL(_:reply:)),
@@ -1275,7 +1460,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model = Model()
             model.onIconChange = { [weak self] in self?.updateIcon() }
             model.onMeetingStart = { [weak self] in self?.show() }
+            model.onHotkeysChange = { [weak self] in self?.installHotkeys() }
         }
+        installHotkeys()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
         item.button?.action = #selector(toggle)
@@ -1370,11 +1557,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func handleURL(_ e: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
         let url = e.paramDescriptor(forKeyword: keyDirectObject)?.stringValue ?? ""
-        if url.hasPrefix("pocket3bar://show") { DispatchQueue.main.async { self.show() } }
-        if url.hasPrefix("pocket3bar://settings") { DispatchQueue.main.async { self.openSettings() } }
-        if url.hasPrefix("pocket3bar://track") {
-            let on = !url.hasSuffix("off")
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.model.setTracking(on ? .on : .off) } }
+        let action = url.replacingOccurrences(of: "pocket3bar://", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        DispatchQueue.main.async { self.perform(action) }
+    }
+
+    /// One place for everything a shortcut or a pocket3bar:// link can do:
+    ///   show, settings, follow, hold, free, track[/off], level, flip,
+    ///   shot/N, save/N, zoom/in, zoom/out, zoom/2.5
+    func perform(_ action: String) {
+        MainActor.assumeIsolated {
+            let parts = action.lowercased().split(separator: "/").map(String.init)
+            let m = model!
+            func say(_ t: String, _ sym: String) {
+                if !panel.isVisible { hud.show(t, symbol: sym, below: iconFrame) }
+            }
+            switch (parts.first ?? "", parts.count > 1 ? parts[1] : nil) {
+            case ("show", _): show()
+            case ("settings", _): openSettings()
+            case ("follow", _), ("track", nil), ("track", "on"):
+                m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video")
+            case ("hold", _), ("track", "off"), ("track-off", _):
+                m.setFraming(.hold); say("Holding the shot", "lock")
+            case ("free", _):
+                m.setFraming(.free); say("Moving freely", "wind")
+            case ("toggle-follow", _):
+                if m.framing == .follow { m.setFraming(.hold); say("Follow me off", "lock") }
+                else { m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video") }
+            case ("level", _): m.recentre(); say("Level", "scope")
+            case ("flip", _): m.flip(); say("Turning round", "arrow.triangle.2.circlepath")
+            case ("shot", let n?):
+                guard let i = Int(n), (1...4).contains(i) else { return }
+                if m.state?.presets[n] != nil { m.preset(i, save: false); say("Shot \(i)", "rectangle.on.rectangle") }
+                else { say("Shot \(i) is empty", "rectangle.dashed") }
+            case ("save", let n?):
+                guard let i = Int(n), (1...4).contains(i) else { return }
+                m.preset(i, save: true); say("Saved shot \(i)", "plus.rectangle.on.rectangle")
+            case ("zoom", let v?):
+                let z: Double?
+                switch v {
+                case "in": z = m.zoomStep(0.5)
+                case "out": z = m.zoomStep(-0.5)
+                default:
+                    z = Double(v).map { v in m.state.map { min($0.ranges.zoom[1], max($0.ranges.zoom[0], v)) } ?? v }
+                    if let z { m.post("api/zoom", ["zoom": z]) }
+                }
+                if let z { say(String(format: "Zoom %.1f×", z), "plus.magnifyingglass") }
+            default:
+                debugLog("unknown action: \(action)")
+            }
+        }
+    }
+
+    var iconFrame: NSRect? {
+        guard let b = item?.button, let w = b.window else { return nil }
+        return w.convertToScreen(b.convert(b.bounds, to: nil))
+    }
+
+    func installHotkeys() {
+        hotkeys?.remove(); hotkeys = nil
+        MainActor.assumeIsolated {
+            guard model.hotkeysOn else { model.hotkeysTaken = []; return }
+            let co = Shortcuts.ctrlOpt, cos = co | shiftKey
+            var keys: [HotKeys.Key] = []
+            let act = { [weak self] (a: String) in { () -> Void in DispatchQueue.main.async { self?.perform(a) } } }
+            for (i, code) in [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4].enumerated() {
+                keys.append(.init(code: code, mods: co, name: "⌃⌥\(i + 1)", down: act("shot/\(i + 1)")))
+                keys.append(.init(code: code, mods: cos, name: "⌃⌥⇧\(i + 1)", down: act("save/\(i + 1)")))
+            }
+            keys.append(.init(code: kVK_ANSI_T, mods: co, name: "⌃⌥T", down: act("toggle-follow")))
+            keys.append(.init(code: kVK_ANSI_L, mods: co, name: "⌃⌥L", down: act("level")))
+            keys.append(.init(code: kVK_ANSI_F, mods: co, name: "⌃⌥F", down: act("flip")))
+            keys.append(.init(code: kVK_ANSI_P, mods: co, name: "⌃⌥P", down: { [weak self] in DispatchQueue.main.async { self?.toggle() } }))
+            keys.append(.init(code: kVK_UpArrow, mods: cos, name: "⌃⌥⇧↑", down: act("zoom/in")))
+            keys.append(.init(code: kVK_DownArrow, mods: cos, name: "⌃⌥⇧↓", down: act("zoom/out")))
+            for (code, name) in [(kVK_LeftArrow, "←"), (kVK_RightArrow, "→"), (kVK_UpArrow, "↑"), (kVK_DownArrow, "↓")] {
+                keys.append(.init(code: code, mods: co, name: "⌃⌥" + name, down: { [weak self] in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.model.arrowDown(UInt16(code)) } }
+                }))
+            }
+            let h = HotKeys(keys)
+            hotkeys = h
+            model.hotkeysTaken = h.taken
+            if !h.taken.isEmpty { debugLog("shortcuts already taken: \(h.taken)") }
         }
     }
 }

@@ -17,6 +17,7 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 | **Lens** | Zoom 1–4× and **Tilt horizon** (roll; snaps to level when you slide back towards 0). Click a slider's name to reset it |
 | **Saved shots** | Four slots: click an empty one to save the current shot, click a saved one to go back to it, ⌥-click to replace it, hover and click × (or right-click) to delete it |
 | **Face tracking** | Follows the point between your eyes and glides there smoothly; keeps running with the menu closed |
+| **Shortcuts** | Global ⌃⌥ shortcuts that work in any app, plus `pocket3bar://` links for the Shortcuts app and Stream Deck (below) |
 | **Settings** | Joystick speed, tracking pace, live preview, open at login, open when a meeting starts, web panel (Settings at the bottom of the menu) |
 | **Live preview** | 16:9 preview with the face box and eye line |
 | **Meeting auto-open** | When Zoom, Meet, FaceTime or any other app turns the camera on, the menu pops open |
@@ -51,7 +52,31 @@ open ~/Applications/Pocket3Bar.app
 - **Hold shot vs Free:** the gimbal only stays where you point it in **Hold shot**. **Free** hands framing back to the camera, which is the smoothest choice if you use the Pocket's own ActiveTrack. Pointing the camera by hand ends Follow me and holds the new shot.
 - **Pace** (Settings) sets how fast Follow me catches up with you: gentle is calmer, quick keeps up with fast moves.
 - **Portrait:** if the Pocket 3's screen is turned vertical it sends portrait video, and most apps show only its middle strip. Tracking accounts for that, but turning the screen horizontal gives meetings the full picture.
-- **Links you can call from scripts or Shortcuts:** `open pocket3bar://show` · `open pocket3bar://track` · `open pocket3bar://track-off`
+- **Keyboard shortcuts** work in any app, so you can reframe without leaving the meeting. A small note under the menu bar icon confirms each one. Turn them off in Settings.
+
+  | Keys | Does |
+  | --- | --- |
+  | ⌃⌥ ← ↑ ↓ → | Point the camera (hold the keys) |
+  | ⌃⌥⇧ ↑ / ↓ | Zoom in / out |
+  | ⌃⌥ 1–4 | Go to a saved shot |
+  | ⌃⌥⇧ 1–4 | Save the shot |
+  | ⌃⌥ T | Follow me on / off |
+  | ⌃⌥ L | Level |
+  | ⌃⌥ F | Turn round |
+  | ⌃⌥ P | Open the menu |
+
+- **Links** do the same from the Shortcuts app ("Open URLs"), a Stream Deck ("Website" action, or "System › Open" with `open pocket3bar://…`), or a script:
+
+  | Link | Does |
+  | --- | --- |
+  | `pocket3bar://shot/1` … `/4` | Go to a saved shot |
+  | `pocket3bar://save/1` … `/4` | Save the shot |
+  | `pocket3bar://follow` · `hold` · `free` | Framing mode (`toggle-follow` switches Follow me) |
+  | `pocket3bar://level` · `flip` | Level, turn round |
+  | `pocket3bar://zoom/in` · `zoom/out` · `zoom/2.5` | Zoom |
+  | `pocket3bar://show` · `settings` | Open the menu, or its settings |
+
+  `pocket3bar://track` and `track-off` still work too.
 
 ## How it works
 
