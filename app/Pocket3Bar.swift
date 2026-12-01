@@ -585,6 +585,8 @@ final class Model: ObservableObject {
         pauseTracking()
         start("point")
         post("api/goto", ["pan": s.target?[0] ?? s.pan, "tilt": min(70, s.ranges.tilt[1])])
+        // Zoomed all the way in too, so even the ceiling shows only a blur of a corner.
+        post("api/zoom", ["zoom": s.ranges.zoom[1]])
         debugLog("turned away")
     }
 
@@ -2043,9 +2045,11 @@ struct PanelView: View {
                 }
                 // Level isn't always 0°: Find the horizon measures what this camera needs (often 1°).
                 let r = Int(m.rollDraft ?? s.roll)
-                slider("Tilt horizon", value: r == m.levelRoll && r != 0 ? "\(r)° · level" : "\(r)°",
+                // Shown from level, so level reads 0° whatever this camera needs underneath.
+                let off = r - m.levelRoll
+                slider("Tilt horizon", value: off == 0 ? "0° · level" : String(format: "%+d°", off),
                        reset: m.levelRoll == 0 ? "Click to level the horizon"
-                           : "Click to level the horizon (\(m.levelRoll)°: what Find the horizon measured for this camera)",
+                           : "Click to level the horizon (the camera itself is set to \(m.levelRoll)° then: what Find the horizon measured)",
                        onReset: { m.rollDraft = Double(m.levelRoll); m.letGo(zoom: false); m.post("api/roll", ["roll": m.levelRoll]) }) {
                     Slider(value: Binding(get: { m.rollDraft ?? s.roll },
                                           set: { raw in
@@ -2068,7 +2072,7 @@ struct PanelView: View {
                            onEditingChanged: { editing in
                                if editing { m.rollSettleBy = nil }
                                else {
-                                   debugLog("tilt horizon: \(Int(m.rollDraft ?? s.roll))°")
+                                   debugLog("tilt horizon: \(Int(m.rollDraft ?? s.roll) - m.levelRoll)° from level (camera \(Int(m.rollDraft ?? s.roll))°)")
                                    m.letGo(zoom: false); m.rollLast = nil; m.rollSnapped = false } })
                 }
             }
