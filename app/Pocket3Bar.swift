@@ -1167,7 +1167,20 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             grabDone = nil
             let k = min(1, 960 / max(pic.extent.width, pic.extent.height))
             let small = pic.transformed(by: CGAffineTransform(scaleX: k, y: k))
-            g(ci.createCGImage(small, from: small.extent), Level.edges(pic, dim: 640))
+            // Bright lamps and LEDs wash out what's next to them: also look for edges in a copy
+            // with the highlights pulled down, and keep the ones not already found.
+            let dim = pic.applyingFilter("CIHighlightShadowAdjust", parameters: ["inputHighlightAmount": 0.2, "inputRadius": 8])
+                .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -1])
+            var edges = Level.edges(pic, dim: 640)
+            let more = Level.edges(dim, dim: 640).filter { e in
+                !edges.contains { f in
+                    (hypot(e.a.x - f.a.x, e.a.y - f.a.y) < 0.01 && hypot(e.b.x - f.b.x, e.b.y - f.b.y) < 0.01) ||
+                    (hypot(e.a.x - f.b.x, e.a.y - f.b.y) < 0.01 && hypot(e.b.x - f.a.x, e.b.y - f.a.y) < 0.01)
+                }
+            }
+            edges += more
+            debugLog("room scan: \(edges.count - more.count) edges, \(more.count) more with the highlights down")
+            g(ci.createCGImage(small, from: small.extent), edges)
         }
 
         if horizonDone != nil {
@@ -2872,9 +2885,19 @@ enum Depth {
                     // Skip the smear between a near thing and what's behind it.
                     let g = max(abs(m.d[i + 1] - m.d[i - 1]), abs(m.d[i + m.w] - m.d[i - m.w]))
                     guard g < 0.05 else { continue }
-                    let inv = v.a * d + v.b
+                    var inv = v.a * d + v.b
+                    // Towards the join with the next view, blend in what that view says (half
+                    // and half at the join), so neighbouring views meet without a step.
+                    let r = ray(v, u, y)
+                    let j = az < v.s.pan ? k - 1 : k + 1
+                    if views.indices.contains(j), let q = project(views[j], r), let dj = views[j].map.at(q.0, q.1) {
+                        let f = r.x * sin(views[j].yaw) - r.z * cos(views[j].yaw)
+                        let invj = Float(f) * (views[j].a * dj + views[j].b)
+                        let wj = Float(min(0.5, abs(az - v.s.pan) / abs(views[j].s.pan - v.s.pan)))
+                        inv = inv * (1 - wj) + invj * wj
+                    }
                     guard inv > 0.12 else { continue }    // further than ~8 m: noise
-                    let p = ray(v, u, y) * Double(1 / inv)
+                    let p = r * Double(1 / inv)
                     out.xyz += [Float(p.x), Float(p.y), Float(p.z)]
                     let ci = (min(h - 1, Int(y * Double(h))) * w + min(w - 1, Int(u * Double(w)))) * 4
                     out.rgb += [Float(v.rgb[ci]) / 255, Float(v.rgb[ci + 1]) / 255, Float(v.rgb[ci + 2]) / 255]
