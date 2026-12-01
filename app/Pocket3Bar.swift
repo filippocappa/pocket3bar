@@ -154,6 +154,15 @@ final class Model: ObservableObject {
     private var lastAutoOpen = 0.0
     private var cameraWasBusy = false
     var onMeetingStart: (() -> Void)?
+    /// Raise an open hand and hold it still to switch Follow me on or off.
+    @Published var gesturesOn = UserDefaults.standard.object(forKey: "gestures") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(gesturesOn, forKey: "gestures")
+            tracker.gestures = gesturesOn
+            tracker.watchCall(gesturesOn && cameraWasBusy)
+        }
+    }
+    var onGesture: (() -> Void)?
     @Published var autoOpen = UserDefaults.standard.object(forKey: "autoOpen") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoOpen, forKey: "autoOpen") }
     }
@@ -161,6 +170,8 @@ final class Model: ObservableObject {
     init() {
         tracker.model = self
         tracker.pace = pace
+        tracker.gestures = gesturesOn
+        tracker.onPalm = { [weak self] in Task { @MainActor in self?.onGesture?() } }
         _ = tracker.previewLayer
         tracker.onProblem = { [weak self] p in Task { @MainActor in self?.videoProblem = p } }
         let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
@@ -177,6 +188,9 @@ final class Model: ObservableObject {
     /// `isInUseByAnotherApplication` ignores this app's own preview and tracking.
     func checkMeeting() {
         let busy = Tracker.findPocket3()?.isInUseByAnotherApplication ?? false
+        // During a call the camera is on anyway, so watching for a raised hand costs no
+        // extra light or wake-up; outside calls it's only watched while Pocket3Bar uses it.
+        if busy != cameraWasBusy { tracker.watchCall(gesturesOn && busy) }
         defer { cameraWasBusy = busy }
         guard busy, !cameraWasBusy else { return }
         debugLog("another app turned the camera on")
@@ -466,6 +480,12 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var frames = 0, startedAt = 0.0
     var wantPreview = false, wantTracking = false
     private var wantSnapshot = false
+    // Hand gestures: an open hand, fingers up, held still for a moment.
+    var gestures = false
+    var onPalm: (() -> Void)?
+    private var inCall = false
+    private var lastHandLook = 0.0, palmSince: Double?, palmAt: CGPoint?, palmMiss = 0
+    private var palmArmed = true, lastPalm = 0.0
     private var snap: ((Data?) -> Void)?, snapSkip = 0
     private lazy var ci = CIContext(options: [.cacheIntermediates: false])
     var onProblem: ((String?) -> Void)?    // nil = video is flowing
@@ -533,7 +553,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     /// Restart the camera if the preview or tracking still wants it.
     private func restartIfWanted(reattach: Bool, why: String) {
-        guard wantPreview || wantTracking else { return }
+        guard wantPreview || wantTracking || inCall else { return }
         debugLog("restarting camera: \(why)")
         start(reattach: reattach) { [weak self] err in self?.onProblem?(err) }
     }
@@ -573,10 +593,20 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func stopIfUnused() {
         queue.async {
             if !self.wantTracking { self.glideStop(); self.face = nil; self.eyes = nil }
-            if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && self.session.isRunning {
+            if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && !self.inCall && self.session.isRunning {
                 self.session.stopRunning()
                 debugLog("session stopped")
             }
+        }
+    }
+
+    /// Keep the camera open while another app (a call) has it on, to watch for a raised hand.
+    func watchCall(_ on: Bool) {
+        queue.async {
+            guard on != self.inCall else { return }
+            self.inCall = on
+            debugLog(on ? "watching for hand gestures during the call" : "stopped watching for gestures")
+            if on { self.start { _ in } } else { self.stopIfUnused() }
         }
     }
 
@@ -668,7 +698,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if snap != nil, let px = CMSampleBufferGetImageBuffer(sb) {
             if snapSkip > 0 { snapSkip -= 1 } else { finishSnapshot(jpeg(px)) }
         }
-        guard wantTracking, let px = CMSampleBufferGetImageBuffer(sb) else { return }
+        guard let px = CMSampleBufferGetImageBuffer(sb) else { return }
         let now = CACurrentMediaTime()
         // The picture people see (this preview, and most meeting apps) is a centred 16:9
         // crop. When the Pocket 3 sends portrait video (screen turned vertical) that crop is
@@ -683,6 +713,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let shape = "\(Int(bw))x\(Int(bh))"
         if shape != lastShape { lastShape = shape; debugLog("video \(shape): tracking in the centred 16:9 crop (\(Int(spanX))° × \(Int(spanY))°)") }
         let toView = { (p: CGPoint) in CGPoint(x: (Double(p.x) - left) / wv, y: (Double(p.y) - top) / hv) }
+
+        if gestures { lookForPalm(px, now, toView) }
+        guard wantTracking else { return }
 
         // Vision is the costly part. About 12 looks a second is plenty: the gimbal eases
         // between speeds anyway, and it leaves the Mac (and its fans) alone.
@@ -749,6 +782,59 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     private func center(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
+
+    /// Four looks a second (each takes 5–30 ms) for an open hand held still for 1.2 s. A wave moves, so saying
+    /// hello on a call doesn't count; the hand has to come down before it counts again.
+    private func lookForPalm(_ px: CVPixelBuffer, _ now: Double, _ toView: (CGPoint) -> CGPoint) {
+        guard now - lastHandLook >= 0.25 else { return }
+        lastHandLook = now
+        let req = VNDetectHumanHandPoseRequest()
+        req.maximumHandCount = 2
+        try? VNImageRequestHandler(cvPixelBuffer: px, options: [:]).perform([req])
+        let palm = (req.results ?? []).compactMap { Tracker.openPalm($0, toView) }.first
+        guard let at = palm else {
+            palmMiss += 1
+            if palmMiss >= 2 { palmSince = nil; palmAt = nil; palmArmed = true }
+            return
+        }
+        palmMiss = 0
+        if let p = palmAt, hypot(at.x - p.x, at.y - p.y) < 0.06, let since = palmSince {
+            if palmArmed && now - since >= 1.2 && now - lastPalm > 3 {
+                palmArmed = false
+                lastPalm = now
+                debugLog("open hand: switching Follow me")
+                onPalm?()
+            }
+        } else {
+            palmSince = now   // new, or moved: start counting again
+            palmAt = at
+        }
+    }
+
+    /// Where an open hand is (its wrist, in the picture's top-left coordinates), if this
+    /// is one: four fingers straight and pointing up, thumb out, big enough to be close.
+    static func openPalm(_ h: VNHumanHandPoseObservation, _ toView: (CGPoint) -> CGPoint) -> CGPoint? {
+        guard let pts = try? h.recognizedPoints(.all) else { return nil }
+        func pt(_ j: VNHumanHandPoseObservation.JointName) -> CGPoint? {
+            guard let p = pts[j], p.confidence > 0.3 else { return nil }
+            return toView(CGPoint(x: p.location.x, y: 1 - p.location.y))
+        }
+        func dist(_ a: CGPoint, _ b: CGPoint) -> Double { hypot(a.x - b.x, a.y - b.y) }
+        guard let wrist = pt(.wrist), (0...1).contains(wrist.x), (0...1).contains(wrist.y) else { return nil }
+        let fingers: [(VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] =
+            [(.indexTip, .indexPIP), (.middleTip, .middlePIP), (.ringTip, .ringPIP), (.littleTip, .littlePIP)]
+        var reach = 0.0
+        for (tip, pip) in fingers {
+            guard let t = pt(tip), let m = pt(pip),
+                  dist(t, wrist) > dist(m, wrist) * 1.2,   // straight, not curled
+                  t.y < wrist.y - 0.02                      // pointing up
+            else { return nil }
+            reach = max(reach, dist(t, wrist))
+        }
+        guard let tt = pt(.thumbTip), let tm = pt(.thumbMP), let im = pt(.indexMCP),
+              dist(tt, im) > dist(tm, im) else { return nil }   // thumb out, not tucked in
+        return reach > 0.12 ? wrist : nil   // someone in the background is too small
+    }
 
     /// Midpoint between the pupils (or eye outlines), in normalized top-left coordinates.
     static func eyePoint(_ o: VNFaceObservation) -> CGPoint? {
@@ -1356,6 +1442,14 @@ struct SettingsPage: View {
                 }
             }
             card {
+                VStack(alignment: .leading, spacing: 6) {
+                    toggle("Hand gestures", $m.gesturesOn)
+                    Text("Raise an open hand and hold it still for a second to turn Follow me on or off. Watched only while the camera is on anyway: in a call, with Follow me, or with the preview.")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            card {
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Web panel").font(.system(size: 12, weight: .semibold))
@@ -1586,6 +1680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.onIconChange = { [weak self] in self?.updateIcon() }
             model.onMeetingStart = { [weak self] in self?.show() }
             model.onHotkeysChange = { [weak self] in self?.installHotkeys() }
+            model.onGesture = { [weak self] in self?.perform("toggle-follow") }
         }
         installHotkeys()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
