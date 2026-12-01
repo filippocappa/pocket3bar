@@ -42,11 +42,13 @@ struct CamState: Decodable {
     let hold: Bool
     let target: [Double]?   // where the gimbal is being held, if it is
     let moving: Bool?
+    let slow: SlowMove?    // a cinematic move under way
     let facing: String
     let ranges: Ranges
     let warning: String?   // the camera differs from the one Pocket3Bar was tested with
     let presets: [String: Preset]
 }
+struct SlowMove: Decodable { let dur: Double; let left: Double }
 struct APIError: Decodable { let error: String? }
 
 enum API {
@@ -805,6 +807,53 @@ final class Model: ObservableObject {
         else if state?.presets[String(i)] != nil { forgetAway(); pauseTracking(); post("api/preset/recall", ["slot": i]) }
     }
     func deletePreset(_ i: Int) { post("api/preset/delete", ["slot": i]) }
+
+    // MARK: Cinematic moves
+    /// How long a slow move takes, and what the Slow move card last had picked.
+    static let slowDurations: [(Double, String)] = [(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"),
+                                                    (300, "5 min"), (600, "10 min"), (1800, "30 min")]
+    @Published var slowFrom = UserDefaults.standard.integer(forKey: "slowFrom") {   // 0: from where it is now
+        didSet { UserDefaults.standard.set(slowFrom, forKey: "slowFrom") }
+    }
+    @Published var slowTo = UserDefaults.standard.object(forKey: "slowTo") as? Int ?? 1 {   // 1–4 a shot, -1 zoom in, -2 zoom out
+        didSet { UserDefaults.standard.set(slowTo, forKey: "slowTo") }
+    }
+    @Published var slowDur = UserDefaults.standard.object(forKey: "slowDur") as? Double ?? 30 {
+        didSet { UserDefaults.standard.set(slowDur, forKey: "slowDur") }
+    }
+    @Published var showSlowMove = false
+    static func durationText(_ secs: Double) -> String {
+        let s = Int(secs.rounded())
+        return s < 60 ? "\(s) s" : s % 60 == 0 ? "\(s / 60) min" : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    /// A slow, eased move to saved shot `to` over `dur` seconds, for B-roll or a timelapse
+    /// recorded in any app. With `from`, the camera goes to that shot first (at the usual
+    /// pace), waits a second, then sets off.
+    func slowMove(to: Int, from: Int? = nil, dur: Double) {
+        guard state?.presets[String(to)] != nil else { return }
+        if let from, state?.presets[String(from)] == nil { return }
+        debugLog("cinematic move: \(from.map { "shot \($0) → " } ?? "")shot \(to) over \(Int(dur)) s")
+        forgetAway(); pauseTracking()
+        var body: [String: Any] = ["slot": to, "dur": dur]
+        if let from { body["from"] = from }
+        post("api/preset/recall", body)
+    }
+    /// A slow push in (all the way in) or pull out (all the way out), keeping the aim.
+    func slowZoom(in zoomIn: Bool, dur: Double) {
+        guard let r = state?.ranges else { return }
+        debugLog("cinematic move: slow zoom \(zoomIn ? "in" : "out") over \(Int(dur)) s")
+        forgetAway(); pauseTracking()
+        post("api/move", ["zoom": zoomIn ? r.zoom[1] : r.zoom[0], "dur": dur])
+    }
+    /// The Slow move card's Start button.
+    func startSlowMove() {
+        switch slowTo {
+        case -1, -2: slowZoom(in: slowTo == -1, dur: slowDur)
+        default: slowMove(to: slowTo, from: slowFrom == 0 || slowFrom == slowTo ? nil : slowFrom, dur: slowDur)
+        }
+    }
+    func stopMove() { debugLog("cinematic move stopped"); post("api/stop") }
 
     /// Save the shot, then a small picture of it (the camera turns on for a moment if it's off).
     func saveShot(_ i: Int) {
@@ -2188,10 +2237,31 @@ struct PanelView: View {
 
     func savedShots(_ s: CamState) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Saved shots").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                .padding(.horizontal, 4)
+            HStack {
+                Text("Saved shots").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                Spacer()
+                if !s.presets.isEmpty && s.slow == nil {
+                    Button { withAnimation(.easeInOut(duration: 0.15)) { m.showSlowMove.toggle() } } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "film").font(.system(size: 10))
+                            Text("Slow move").font(.system(size: 11))
+                            Image(systemName: m.showSlowMove ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundStyle(m.showSlowMove ? Color.accentColor : Color.secondary)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("A slow, smooth move to a saved shot, or a slow zoom, for B-roll and timelapses")
+                }
+            }
+            .padding(.horizontal, 4)
             HStack(spacing: 6) {
                 ForEach(1...4, id: \.self) { i in ShotSlot(m: m, i: i, p: s.presets[String(i)]) }
+            }
+            if let slow = s.slow {
+                slowProgress(slow)
+            } else if m.showSlowMove && !s.presets.isEmpty {
+                SlowMoveCard(m: m, presets: s.presets)
             }
             if s.presets.isEmpty {
                 Text("A shot remembers where the camera points, its zoom and horizon. Click + to save the one you have now; click it later and the camera goes back there.")
@@ -2200,6 +2270,24 @@ struct PanelView: View {
                     .padding(.horizontal, 4)
             }
         }
+    }
+
+    /// A cinematic move under way: how far along, and Stop.
+    func slowProgress(_ slow: SlowMove) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "film").font(.system(size: 11)).foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("Slow move").font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Text(Model.durationText(slow.left) + " left").font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                }
+                ProgressView(value: max(0, min(1, 1 - slow.left / max(1, slow.dur)))).controlSize(.small)
+            }
+            Button("Stop") { m.stopMove() }.controlSize(.small)
+        }
+        .padding(10)
+        .tile(10)
     }
 
     var footer: some View {
@@ -2318,6 +2406,11 @@ struct ShotSlot: View {
         .contextMenu {
             if p != nil {
                 Button("Go to shot \(i)") { m.preset(i, save: false) }
+                Menu("Glide here slowly") {
+                    ForEach(Model.slowDurations, id: \.0) { d, label in
+                        Button("Over \(label)") { m.slowMove(to: i, dur: d) }
+                    }
+                }
                 Button("Replace with the current shot") { m.preset(i, save: true) }
                 Divider()
                 Button("Delete shot \(i)") { m.deletePreset(i) }
@@ -2325,6 +2418,70 @@ struct ShotSlot: View {
                 Button("Save the current shot as \(i)") { m.preset(i, save: true) }
             }
         }
+    }
+}
+
+/// Set up a cinematic move: from a saved shot (or where the camera is), to another or a
+/// slow zoom, over a set time.
+struct SlowMoveCard: View {
+    @ObservedObject var m: Model
+    let presets: [String: Preset]
+
+    var saved: [Int] { (1...4).filter { presets[String($0)] != nil } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                GridRow {
+                    label("From")
+                    Picker("", selection: $m.slowFrom) {
+                        Text("Where it points now").tag(0)
+                        ForEach(saved, id: \.self) { Text("Shot \($0)").tag($0) }
+                    }
+                }
+                GridRow {
+                    label("To")
+                    Picker("", selection: $m.slowTo) {
+                        ForEach(saved, id: \.self) { Text("Shot \($0)").tag($0) }
+                        Divider()
+                        Text("Zoom all the way in").tag(-1)
+                        Text("Zoom all the way out").tag(-2)
+                    }
+                }
+                GridRow {
+                    label("Over")
+                    Picker("", selection: $m.slowDur) {
+                        ForEach(Model.slowDurations, id: \.0) { Text($0.1).tag($0.0) }
+                    }
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            HStack(alignment: .top, spacing: 8) {
+                Text(note).font(.system(size: 10)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("Start") { m.startSlowMove() }.controlSize(.small).keyboardShortcut(.defaultAction)
+                    .disabled(m.slowTo > 0 && presets[String(m.slowTo)] == nil)
+            }
+        }
+        .padding(10)
+        .tile(10)
+        .onAppear {
+            // Pick saved shots if what was picked last time has gone.
+            if m.slowTo > 0, presets[String(m.slowTo)] == nil { m.slowTo = saved.last ?? -1 }
+            if m.slowFrom > 0, presets[String(m.slowFrom)] == nil { m.slowFrom = 0 }
+        }
+    }
+
+    var note: String {
+        m.slowTo < 0 ? "Keeps the aim and zooms slowly. Start recording first; the joystick stops it."
+            : "Eases in and out. Start recording first; the joystick stops it."
+    }
+
+    func label(_ t: String) -> some View {
+        Text(t).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).frame(width: 34, alignment: .leading)
     }
 }
 
@@ -4737,6 +4894,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case ("save", let n?):
                 guard let i = Int(n), (1...4).contains(i) else { return }
                 m.preset(i, save: true); say("Saved shot \(i)", "plus.rectangle.on.rectangle")
+            case ("move", _):
+                // move/<to>/<secs> or move/<from>/<to>/<secs>: a slow move to a saved shot.
+                let n = parts.dropFirst().compactMap { Int($0) }
+                guard n.count == parts.count - 1, n.count == 2 || n.count == 3, let secs = n.last,
+                      let to = n.dropLast().last, (1...4).contains(to) else { return }
+                let from = n.count == 3 ? n[0] : nil
+                guard m.state?.presets[String(to)] != nil, from.map({ m.state?.presets[String($0)] != nil }) ?? true else {
+                    say("That shot is empty", "rectangle.dashed"); return
+                }
+                m.slowMove(to: to, from: from, dur: Double(secs))
+                say("Slow move to shot \(to) · " + Model.durationText(Double(secs)), "film")
+            case ("push", let v?):
+                // push/in/<secs> or push/out/<secs>: a slow zoom, keeping the aim.
+                guard v == "in" || v == "out", parts.count == 3, let secs = Double(parts[2]) else { return }
+                m.slowZoom(in: v == "in", dur: secs)
+                say("Slow zoom \(v) · " + Model.durationText(secs), "film")
+            case ("stop", _): m.stopMove(); say("Stopped", "stop.fill")
             case ("zoom", let v?):
                 let z: Double?
                 switch v {

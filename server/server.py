@@ -44,6 +44,8 @@ GLIDE_TIMEOUT = 0.5   # s: a glide speed lapses (eases to a stop) if the page st
 GLIDE_EASE = 0.25
 LENS_SETTLE = 2.0     # s: the camera reports the old zoom/roll for up to ~1 s after a change
 MOVE_MIN, MOVE_MAX = 0.6, 3.0   # s: a move to a saved shot takes longer the further it goes
+SLOW_MAX = 1800       # s: a cinematic move can take up to half an hour
+SLOW_PAUSE = 1.0      # s: still at the first shot before a cinematic move from it sets off
 
 # What Pocket3Bar was tested against. None of the camera's webcam behaviour is documented
 # by DJI, so if a firmware update changes the USB release number or the control ranges,
@@ -219,31 +221,56 @@ class Gimbal:
         self.path = None
         self.cmd_vel = self.vel = (0.0, 0.0)
 
-    def travel(self, pan, tilt, zoom, roll):
-        """Ease to a saved shot: slow to start, quicker in the middle, slow to arrive,
-        with zoom and horizon changing along the way instead of jumping."""
+    def _end(self, pan=None, tilt=None, zoom=None, roll=None):
+        """Where a move ends, clamped to the camera; anything not given stays as it is now."""
         self.ensure()
         r = self.ranges
-        end = {"pan": clamp(pan, *r["pan"]), "tilt": clamp(tilt, *r["tilt"]),
-               "zoom": clamp(zoom, *r["zoom"]), "roll": clamp(int(roll), *r["roll"])}
+        p0, t0 = self.target or self.position()
+        return {"pan": clamp(p0 if pan is None else pan, *r["pan"]),
+                "tilt": clamp(t0 if tilt is None else tilt, *r["tilt"]),
+                "zoom": clamp(zoom_now() if zoom is None else zoom, *r["zoom"]),
+                "roll": clamp(int(roll_now() if roll is None else roll), *r["roll"])}
+
+    def travel(self, pan=None, tilt=None, zoom=None, roll=None, dur=None, then=None):
+        """Ease to a saved shot: slow to start, quicker in the middle, slow to arrive,
+        with zoom and horizon changing along the way instead of jumping. `dur` (s) makes
+        it a cinematic move that takes that long; `then` = (end, dur) is a second move
+        that sets off from there after a short pause (a slow move from one shot to another)."""
+        end = self._end(pan, tilt, zoom, roll)
         p0, t0 = self.target or self.position()
         start = {"pan": p0, "tilt": t0, "zoom": zoom_now(), "roll": roll_now()}
-        dur = clamp(MOVE_MIN + math.hypot(end["pan"] - p0, end["tilt"] - t0) / 70
-                    + abs(end["zoom"] - start["zoom"]) * 0.3, MOVE_MIN, MOVE_MAX)
+        if dur is None:
+            dur = clamp(MOVE_MIN + math.hypot(end["pan"] - p0, end["tilt"] - t0) / 70
+                        + abs(end["zoom"] - start["zoom"]) * 0.3, MOVE_MIN, MOVE_MAX)
+        else:
+            dur = clamp(float(dur), MOVE_MIN, SLOW_MAX)
         self.cmd_vel = self.vel = (0.0, 0.0)
         self.target, self.target_time = (p0, t0), time.time()
         self.hold = True
-        self.path = {"from": start, "to": end, "t0": time.time(), "dur": dur, "zoom": None, "roll": None}
+        self.path = {"from": start, "to": end, "t0": time.time(), "dur": dur, "zoom": None, "roll": None,
+                     "then": then, "slow": dur > MOVE_MAX}
+        if dur > MOVE_MAX:
+            note(f"cinematic move over {dur:.0f} s to pan {end['pan']:.0f} tilt {end['tilt']:.0f} zoom {end['zoom']:.1f}")
         return end
+
+    def _next_leg(self, path, now):
+        """The first move of a shot-to-shot cinematic move arrived: hold still a moment, then go."""
+        end, dur = path["then"]
+        start = {"pan": path["to"]["pan"], "tilt": path["to"]["tilt"], "zoom": zoom_now(), "roll": roll_now()}
+        self.path = {"from": start, "to": end, "t0": now + SLOW_PAUSE, "dur": clamp(float(dur), MOVE_MIN, SLOW_MAX),
+                     "zoom": path["zoom"], "roll": path["roll"], "then": None, "slow": True}
+        note(f"cinematic move over {self.path['dur']:.0f} s to pan {end['pan']:.0f} tilt {end['tilt']:.0f}")
 
     def lens_moved(self, key):
         """Zoom or horizon was set by hand mid-move: leave that one alone from now on."""
         path = self.path
         if path:
             path["to"].pop(key, None)
+            if path.get("then"):
+                path["then"][0].pop(key, None)
 
     def _follow(self, path, now):
-        k = min(1.0, (now - path["t0"]) / path["dur"])
+        k = max(0.0, min(1.0, (now - path["t0"]) / path["dur"]))
         e = (1 - math.cos(math.pi * k)) / 2
         at = {key: path["from"][key] + (v - path["from"][key]) * e for key, v in list(path["to"].items())}
         if self.path is not path:   # cancelled meanwhile by a direct move
@@ -251,7 +278,9 @@ class Gimbal:
         self.target, self.target_time = (at["pan"], at["tilt"]), now
         if "zoom" in at:
             z = round(at["zoom"], 2)
-            if path["zoom"] is None or abs(z - path["zoom"]) >= 0.02 or (k >= 1 and z != path["zoom"]):
+            # Slow moves zoom in the camera's smallest steps, so a push-in doesn't jump.
+            step = 0.01 if path.get("slow") else 0.02
+            if path["zoom"] is None or abs(z - path["zoom"]) >= step - 1e-9 or (k >= 1 and z != path["zoom"]):
                 set_zoom(z)
                 path["zoom"] = z
         if "roll" in at:
@@ -260,7 +289,10 @@ class Gimbal:
                 set_roll(rl)
                 path["roll"] = rl
         if k >= 1:
-            self.path = None
+            if path.get("then"):
+                self._next_leg(path, now)
+            else:
+                self.path = None
 
     def _loop(self):
         last_check = 0.0
@@ -390,6 +422,11 @@ def state():
         "facing": "selfie" if pan > 90 else "front",
         "target": [round(x, 2) for x in target] if target else None,
         "moving": path is not None,
+        # A cinematic move: how long it takes and how much of it is left (s).
+        "slow": {"dur": round(path["dur"] + (path["then"][1] if path.get("then") else 0)),
+                 "left": round(max(0, path["t0"] + path["dur"] - time.time())
+                               + (path["then"][1] + SLOW_PAUSE if path.get("then") else 0))}
+                if path and (path.get("slow") or path.get("then")) else None,
         "ranges": gimbal.ranges,
         "firmware": gimbal.firmware,
         "warning": gimbal.warning,
@@ -501,7 +538,30 @@ def handle(path, body):
         p = load_presets().get(str(body["slot"]))
         if not p:
             raise CameraError("empty preset")
-        gimbal.travel(p["pan"], p["tilt"], p["zoom"], p["roll"])
+        dur = float(body["dur"]) if body.get("dur") else None
+        first = body.get("from")
+        if first is not None and dur:
+            # A cinematic move from one shot to another: there first at the usual pace,
+            # then slowly on to this one.
+            a = load_presets().get(str(first))
+            if not a:
+                raise CameraError("empty preset")
+            gimbal.travel(a["pan"], a["tilt"], a["zoom"], a["roll"],
+                          then=(gimbal._end(p["pan"], p["tilt"], p["zoom"], p["roll"]), dur))
+        else:
+            gimbal.travel(p["pan"], p["tilt"], p["zoom"], p["roll"], dur=dur)
+    elif path == "/api/move":
+        # A cinematic move from where the camera is now: anything not given stays put
+        # (only "zoom" is a slow push in or pull out).
+        num = lambda k: float(body[k]) if body.get(k) is not None else None
+        gimbal.travel(num("pan"), num("tilt"), num("zoom"), num("roll"), dur=float(body["dur"]))
+    elif path == "/api/stop":
+        # Stop a move where it is and hold there.
+        gimbal.ensure()
+        here = gimbal.target or gimbal.position()
+        if gimbal.path:
+            note("move stopped by the app")
+        gimbal.goto(*here)
     else:
         raise KeyError(path)
     return state()

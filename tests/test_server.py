@@ -261,6 +261,68 @@ class LensAndPresetTest(CameraTest):
             server.handle("/api/preset/recall", {"slot": 3})
 
 
+class CinematicMoveTest(CameraTest):
+    def save(self, slot, pan, tilt, zoom):
+        server.handle("/api/goto", {"pan": pan, "tilt": tilt})
+        server.handle("/api/zoom", {"zoom": zoom})
+        server.handle("/api/preset/save", {"slot": slot})
+
+    def wait(self, secs):
+        deadline = time.time() + secs
+        while server.gimbal.path and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertIsNone(server.gimbal.path)
+
+    def test_a_shot_can_be_reached_slowly(self):
+        self.save(1, 40, 0, 1)
+        server.handle("/api/goto", {"pan": 0, "tilt": 0})
+        s = server.handle("/api/preset/recall", {"slot": 1, "dur": 4})
+        self.assertEqual(s["slow"]["dur"], 4)
+        time.sleep(1)
+        self.assertLess(self.pantilt()[0], 15)      # a quarter of the way in time: well short of halfway
+        self.assertGreater(server.handle("/api/state", {})["slow"]["left"], 2)
+        self.wait(4)
+        self.assertEqual(self.pantilt()[0], 40)
+        self.assertIsNone(server.handle("/api/state", {})["slow"])
+
+    def test_from_one_shot_to_another(self):
+        self.save(1, -20, 0, 1)
+        self.save(2, 30, 0, 2)
+        server.handle("/api/goto", {"pan": 60, "tilt": 0})
+        s = server.handle("/api/preset/recall", {"slot": 2, "from": 1, "dur": 2})
+        self.assertTrue(s["slow"])
+        pans = []
+        while server.gimbal.path:
+            pans.append(self.pantilt()[0])
+            time.sleep(0.05)
+        self.assertIn(-20, pans)                    # went to the first shot and waited there
+        after = pans[pans.index(-20):]
+        self.assertEqual(after, sorted(after))      # then on to the second, one way only
+        s = server.handle("/api/state", {})
+        self.assertEqual((s["pan"], s["zoom"]), (30, 2.0))
+
+    def test_slow_push_in_keeps_the_aim(self):
+        server.handle("/api/goto", {"pan": 10, "tilt": 5})
+        server.handle("/api/move", {"zoom": 2, "dur": 1.5})
+        zooms = []
+        while server.gimbal.path:
+            zooms.append(server.zoom_now())
+            time.sleep(0.05)
+        self.assertTrue(any(1.2 < z < 1.8 for z in zooms))
+        self.assertEqual(self.pantilt(), (10, 5))
+        self.assertEqual(server.zoom_now(), 2.0)
+
+    def test_stop_holds_where_it_got_to(self):
+        server.handle("/api/move", {"pan": 60, "dur": 3})
+        time.sleep(1.5)
+        server.handle("/api/stop", {})
+        self.assertIsNone(server.gimbal.path)
+        here = self.pantilt()[0]
+        self.assertTrue(5 < here < 55)
+        time.sleep(0.3)
+        self.assertEqual(self.pantilt()[0], here)
+
+
 class FirmwareCheckTest(CameraTest):
     def test_tested_camera_has_no_warning(self):
         s = server.state()
