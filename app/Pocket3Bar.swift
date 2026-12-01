@@ -267,7 +267,9 @@ final class Model: ObservableObject {
         Task { @MainActor in
             room.status = "Zooming out…"
             if zoom0 > 1.01 { await run("api/zoom", ["zoom": 1]) }
-            await run("api/focus", ["far": true])
+            // Autofocus at every stop: the wall right behind the desk is near, the far side
+            // of the room isn't, and one fixed focus left one of them blurred.
+            await run("api/focus", ["auto": true])
             var got: [ScanStop] = []
             for (i, p) in pans.enumerated() {
                 room.status = "Looking round: \(i + 1) of \(pans.count)…"
@@ -279,7 +281,7 @@ final class Model: ObservableObject {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     await run(nil)
                 } while ((state?.moving ?? false) || abs((state?.pan ?? p) - p) > 1.5) && CACurrentMediaTime() - t0 < 10
-                try? await Task.sleep(nanoseconds: 900_000_000)
+                try? await Task.sleep(nanoseconds: 1_600_000_000)   // picture and focus settle
                 let at = (state?.pan ?? p, state?.tilt ?? 0)
                 let t = tracker
                 let (img, edges) = await withCheckedContinuation { c in t.grab { c.resume(returning: ($0, $1)) } }
@@ -289,7 +291,6 @@ final class Model: ObservableObject {
                 }
             }
             tracker.keepOpen(false)
-            await run("api/focus", ["auto": true])
             if zoom0 > 1.01 { await run("api/zoom", ["zoom": zoom0]) }
             await run("api/goto", ["pan": home.0, "tilt": home.1])
             if !wasHolding { await run("api/release") }
@@ -2766,6 +2767,7 @@ enum Depth {
             var a: Float = 1.833, b: Float = 0.167   // nearness → 1/metres: 1 → 0.5 m, 0 → 6 m
         }
         var views: [View] = []
+        try? FileManager.default.removeItem(at: scanDir)
         for s in stops {
             guard let m = map(model, s.image) else { continue }
             let w = s.image.width, h = s.image.height
