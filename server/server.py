@@ -34,6 +34,7 @@ PORT = int(os.environ.get("PORT", "8765"))
 
 CT, XU = 1, 6                    # camera terminal / extension unit entity ids
 ZOOM, PANTILT, ROLL = 11, 13, 15  # UVC selectors
+FOCUS, AUTOFOCUS = 6, 8           # focus position (0 = far, 4095 = close on the Pocket 3), autofocus on/off
 ARCSEC = 3600
 # Pan covers the whole range the camera reports (-35 to 215 on firmware 0504), so one
 # move can swing between front (about 0) and selfie (about 180).
@@ -375,6 +376,9 @@ def state():
     }
 
 
+focus_before = None   # where autofocus had the lens before "focus far"
+
+
 def handle(path, body):
     if path == "/api/state":
         return state()
@@ -398,9 +402,10 @@ def handle(path, body):
         cur = gimbal.target or gimbal.position()
         gimbal.goto(cur[0], 0)
     elif path == "/api/recentre":
-        # Straight ahead on the side it faces, tilt and horizon flat.
+        # Straight ahead on the side it faces, tilt flat, horizon at the level setting the
+        # app found (0 if none).
         gimbal.ensure()
-        set_roll(0)
+        set_roll(clamp(int(body.get("roll", 0)), *gimbal.ranges["roll"]))
         cur = gimbal.target or gimbal.position()
         gimbal.goto(180 if cur[0] > 90 else 0, 0)
     elif path == "/api/flip":
@@ -415,6 +420,21 @@ def handle(path, body):
         r = clamp(int(body["roll"]), *gimbal.ranges["roll"])
         gimbal.lens_moved("roll")
         set_roll(r)
+    elif path == "/api/focus":
+        # {"far": true}: autofocus off, focus on the far end (to measure the room's edges);
+        # {"auto": true}: autofocus back on. The camera's autofocus doesn't refocus a still
+        # scene by itself, so first put the focus back where it was.
+        global focus_before
+        if body.get("far"):
+            if focus_before is None:
+                focus_before = get("81", FOCUS, 2)
+            set_ctrl(AUTOFOCUS, b"\x00")
+            set_ctrl(FOCUS, struct.pack("<H", 0))
+        else:
+            if focus_before is not None:
+                set_ctrl(FOCUS, focus_before)
+                focus_before = None
+            set_ctrl(AUTOFOCUS, b"\x01")
     elif path == "/api/preset/save":
         p = load_presets()
         s = state()

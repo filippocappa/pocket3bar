@@ -96,6 +96,20 @@ class GimbalTest(CameraTest):
         server.handle("/api/recentre", {})
         self.assertEqual(self.pantilt(), (180, 0))
 
+    def test_recentre_keeps_the_level_setting_it_is_given(self):
+        server.handle("/api/goto", {"pan": 30, "tilt": -20})
+        s = server.handle("/api/recentre", {"roll": -2})
+        self.assertEqual(self.pantilt(), (0, 0))
+        self.assertEqual(s["roll"], -2)
+
+    def test_focus_far_then_back_to_auto(self):
+        server.handle("/api/focus", {"far": True})
+        self.assertEqual(server.get("81", server.AUTOFOCUS, 1), b"\x00")
+        self.assertEqual(server.get("81", server.FOCUS, 2), b"\x00\x00")
+        server.handle("/api/focus", {"auto": True})
+        self.assertEqual(server.get("81", server.AUTOFOCUS, 1), b"\x01")
+        self.assertEqual(server.get("81", server.FOCUS, 2), (800).to_bytes(2, "little"))   # where it was
+
     def test_release_stops_holding(self):
         server.handle("/api/goto", {"pan": 5, "tilt": 0})
         s = server.handle("/api/release", {})

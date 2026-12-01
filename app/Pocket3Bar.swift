@@ -167,56 +167,70 @@ final class Model: ObservableObject {
     @Published var levelling: String?
     @Published var levelResult: String?
 
-    /// Find the horizon and straighten it. Vision guesses the tilt from the straight lines
-    /// in the picture, but walls seen at an angle lean one way on the left and the other way
-    /// on the right, so look a little left, ahead and right and average. Take that off the
-    /// horizon setting, and look again, up to three rounds, until it's within 1°.
+    /// The horizon setting Find the horizon settled on; Re-centre goes back to it.
+    @Published var levelRoll = UserDefaults.standard.integer(forKey: "levelRoll") {
+        didSet { UserDefaults.standard.set(levelRoll, forKey: "levelRoll") }
+    }
+
+    /// Find the horizon and straighten it, from the room's vertical edges (door frames,
+    /// furniture, corners): unlike horizontal lines they don't slant with perspective, so
+    /// they show how far the picture is turned wherever the camera points. Zoom out and focus
+    /// far to see the most of them, look ahead and a little either side with the camera
+    /// level, take the tilt off the horizon setting, and look again until it's within half a
+    /// degree. Then put everything back as it was.
     func findHorizon() {
         guard levelling == nil, let s0 = state else { return }
         let wasFollowing = trackMode == .on, wasHolding = s0.hold
         if wasFollowing { setTracking(.off) }
-        let home = (s0.target?[0] ?? s0.pan, s0.target?[1] ?? s0.tilt)
+        let home = (s0.target?[0] ?? s0.pan, s0.target?[1] ?? s0.tilt), zoom0 = s0.zoom
         levelResult = nil
         Task { @MainActor in
             var roll = s0.roll
-            var result = "Couldn't see straight lines on both sides to tell. Try facing a part of the room with more edges."
-            for round in 1...3 {
-                levelling = "Looking around, round \(round) of 3…"
-                // Median reading at a pan offset (two tries: the first can miss while the camera wakes).
-                @MainActor func look(_ dp: Double) async -> Double? {
-                    await run("api/goto", ["pan": home.0 + dp, "tilt": home.1])
-                    try? await Task.sleep(nanoseconds: 1_300_000_000)   // get there and settle
-                    for _ in 0..<2 {
-                        let t = tracker
-                        let r = await withCheckedContinuation { c in t.measureHorizon(1.0) { c.resume(returning: $0) } }.sorted()
-                        if r.count >= 3 { return r[r.count / 2] }
-                    }
-                    return nil
+            var result = "Couldn't see enough vertical edges (door frames, furniture, corners) to tell. Try facing a part of the room with more of them."
+            levelling = "Zooming out…"
+            if zoom0 > 1.01 { await run("api/zoom", ["zoom": 1]) }
+            await run("api/focus", ["far": true])
+            // How far the picture is turned at a pan offset, and how many edges say so
+            // (two tries: the first can miss while the camera wakes).
+            @MainActor func look(_ dp: Double) async -> (deg: Double, n: Int)? {
+                await run("api/goto", ["pan": home.0 + dp, "tilt": 0])
+                try? await Task.sleep(nanoseconds: 1_200_000_000)   // get there and settle
+                for _ in 0..<2 {
+                    let t = tracker
+                    let r = await withCheckedContinuation { c in t.measureLevel(0.8) { c.resume(returning: $0) } }
+                    let leans = r.compactMap(\.lean).sorted()
+                    if leans.count >= 2 { return (leans[leans.count / 2], r.map(\.n).max() ?? 0) }
                 }
-                // A left and a right reading balance each other; if one side has nothing
-                // straight to go by, look further that way.
-                var left = await look(-20)
-                if left == nil { left = await look(-35) }
-                let ahead = await look(0)
-                var right = await look(20)
-                if right == nil { right = await look(35) }
-                let reads = [left, ahead, right].compactMap { $0 }
-                guard let l = left, let r = right else { break }
-                let tilt = ((l + r) / 2 + (ahead ?? (l + r) / 2)) / 2
-                debugLog(String(format: "find horizon: round %d, readings %@ → tilt %+.1f° at setting %.0f°", round,
-                                reads.map { String(format: "%+.1f", $0) }.joined(separator: " "), tilt, roll))
-                if abs(tilt) < 1 {
+                return nil
+            }
+            for round in 1...4 {
+                levelling = "Looking around, round \(round) of 4…"
+                var reads: [(deg: Double, n: Int)] = []
+                for dp in [0.0, -15, 15] { if let r = await look(dp) { reads.append(r) } }
+                guard !reads.isEmpty else { break }
+                // Views with more edges to go by count more.
+                let w = Double(reads.reduce(0) { $0 + $1.n })
+                let tilt = reads.reduce(0) { $0 + $1.deg * Double($1.n) } / max(1, w)
+                debugLog(String(format: "find horizon: round %d, %@ → tilt %+.2f° at setting %.0f°", round,
+                                reads.map { String(format: "%+.2f (%d edges)", $0.deg, $0.n) }.joined(separator: ", "), tilt, roll))
+                if abs(tilt) <= 0.5 {
                     result = String(format: "Level (within %.1f°). Horizon setting %d°.", abs(tilt), Int(roll)); break
                 }
-                // Positive roll lifts the right side, so take the tilt off it.
-                let next = max(-30, min(30, (roll - tilt).rounded()))
-                if next == roll { result = "Horizon setting \(Int(roll))°: as straight as it goes in whole degrees."; break }
+                // A negative horizon setting raises the right side (checked on the camera:
+                // at -15° the room rises about 11° to the right), so add the lean to it.
+                let next = max(-30, min(30, (roll + tilt).rounded()))
+                if next == roll {
+                    result = String(format: "Horizon setting %d°: %.1f° off, as close as whole degrees go.", Int(roll), abs(tilt)); break
+                }
                 roll = next
                 rollDraft = roll; letGo(zoom: false)
                 await run("api/roll", ["roll": Int(roll)])
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
                 result = "Horizon setting \(Int(roll))°."
             }
+            levelRoll = Int(roll)
+            await run("api/focus", ["auto": true])
+            if zoom0 > 1.01 { await run("api/zoom", ["zoom": zoom0]) }
             await run("api/goto", ["pan": home.0, "tilt": home.1])
             if !wasHolding { await run("api/release") }
             if wasFollowing { setTracking(.on) }
@@ -438,7 +452,8 @@ final class Model: ObservableObject {
     @Published var hotkeysTaken: [String] = []    // shortcuts another app already uses
     var onHotkeysChange: (() -> Void)?
 
-    func recentre() { start("level"); pauseTracking(); post("api/recentre") }
+    /// Straight ahead, camera level, horizon at the setting Find the horizon found.
+    func recentre() { start("level"); pauseTracking(); post("api/recentre", ["roll": levelRoll]) }
     /// Double-click on the joystick, like on the Pocket itself. Waits a moment so the
     /// joystick's last glide reaches the server before the move.
     func joystickDoubleTap() {
@@ -539,10 +554,77 @@ struct TrackDebug {
     var state = "", following = false, mirrored = false, span = ""
     var looks = 0.0, faceMs = 0.0, bodyMs: Double?, handMs: Double?
     var horizon: Double?   // degrees, Vision's guess; positive = rises to the right
+    var edges: [Edge] = [], lean: Double?, leanCount = 0, edgeMs: Double?   // from vertical edges
 }
 
 final class DebugFeed: ObservableObject {
     @Published var d = TrackDebug()
+}
+
+/// A straight edge in the picture (0–1, top-left origin).
+struct Edge { var a: CGPoint, b: CGPoint, vertical: Bool }
+
+/// Is the picture level? Measured from the room's vertical edges: door frames, furniture,
+/// corners. Horizontal lines slant with perspective (a wall seen at an angle), so they lean
+/// one way on the left and the other on the right; vertical ones stay vertical wherever the
+/// camera points, as long as it isn't tilted up or down.
+enum Level {
+    /// Vision's outlines of everything in the picture, simplified into straight pieces; keeps
+    /// the ones at least 6% of the picture's height long. 10–40 ms, so only on demand.
+    static func edges(_ pic: CIImage) -> [Edge] {
+        let req = VNDetectContoursRequest()
+        req.maximumImageDimension = 384
+        req.contrastAdjustment = 1.5
+        try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
+        guard let obs = req.results?.first else { return [] }
+        let asp = pic.extent.width / max(1, pic.extent.height)
+        var out: [Edge] = []
+        for i in 0..<min(obs.contourCount, 4000) {
+            guard let c = try? obs.contour(at: i), c.pointCount >= 8,
+                  let p = try? c.polygonApproximation(epsilon: 0.003).normalizedPoints, p.count >= 2 else { continue }
+            for j in 1..<p.count {
+                let a = CGPoint(x: CGFloat(p[j - 1].x), y: 1 - CGFloat(p[j - 1].y))
+                let b = CGPoint(x: CGFloat(p[j].x), y: 1 - CGFloat(p[j].y))
+                let dx = abs(b.x - a.x) * asp, dy = abs(b.y - a.y)
+                guard hypot(dx, dy) > 0.06 else { continue }
+                // The picture's own border isn't an edge in the room.
+                let m = 0.015
+                if (a.x < m && b.x < m) || (a.x > 1 - m && b.x > 1 - m) || (a.y < m && b.y < m) || (a.y > 1 - m && b.y > 1 - m) { continue }
+                out.append(Edge(a: a, b: b, vertical: atan2(dx, dy) < 25 * .pi / 180))
+            }
+        }
+        return out
+    }
+
+    /// How far the picture is turned, in degrees (positive = rises to the right, like
+    /// Vision's horizon), and how many vertical edges agree. Nil with fewer than 3.
+    static func tilt(_ edges: [Edge], aspect: Double) -> (deg: Double, n: Int)? {
+        // Each vertical edge's lean: its top to the left means the picture rises to the right.
+        let items: [(ang: Double, x: Double, w: Double)] = edges.filter(\.vertical).map { e in
+            let (top, bot) = e.a.y < e.b.y ? (e.a, e.b) : (e.b, e.a)
+            let dx = Double(top.x - bot.x) * aspect, up = Double(bot.y - top.y)
+            return (atan2(-dx, up) * 180 / .pi, (Double(top.x + bot.x) / 2 - 0.5) * aspect, hypot(dx, up))
+        }
+        guard items.count >= 3 else { return nil }
+        // Longer edges count more; anything far from the bulk (a slanted chair back) doesn't.
+        let sorted = items.sorted { $0.ang < $1.ang }
+        let half = sorted.reduce(0) { $0 + $1.w } / 2
+        var acc = 0.0, median = sorted[0].ang
+        for i in sorted { acc += i.w; if acc >= half { median = i.ang; break } }
+        let inl = items.filter { abs($0.ang - median) < 4 }
+        guard inl.count >= 3 else { return nil }
+        let W = inl.reduce(0) { $0 + $1.w }
+        let ma = inl.reduce(0) { $0 + $1.ang * $1.w } / W
+        // When the camera points up or down, vertical edges converge: they lean more the
+        // further they are from the middle. With edges on both sides, fit that and take the
+        // lean in the middle.
+        let mx = inl.reduce(0) { $0 + $1.x * $1.w } / W
+        let sxx = inl.reduce(0) { $0 + $1.w * ($1.x - mx) * ($1.x - mx) }
+        let sxy = inl.reduce(0) { $0 + $1.w * ($1.x - mx) * ($1.ang - ma) }
+        let bothSides = inl.contains { $0.x < -0.2 } && inl.contains { $0.x > 0.2 }
+        let deg = bothSides && sxx > 0 ? ma - (sxy / sxx) * mx : ma
+        return (deg, inl.count)
+    }
 }
 
 final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -579,8 +661,13 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var onDebug: ((TrackDebug) -> Void)?
     private var dbg = TrackDebug(), lastDebugLog = 0.0, lastHorizon = 0.0
     // Measuring the horizon for "Find the horizon": readings over a second or so.
-    private var horizonReads: [Double] = [], horizonFor = 0.0, horizonUntil = 0.0, lastHorizonRead = 0.0
-    private var horizonDone: (([Double]) -> Void)?, horizonToken = 0
+    struct LevelRead {
+        var lean: Double?
+        var n: Int
+        var horizon: Double?
+    }
+    private var horizonReads: [LevelRead] = [], horizonFor = 0.0, horizonUntil = 0.0, lastHorizonRead = 0.0
+    private var horizonDone: (([LevelRead]) -> Void)?, horizonToken = 0, lastEdges = 0.0
     // Where the face was last seen, for a while after: a hand in front of it hides it.
     private var lastFaceBox: CGRect?, lastFaceAt = 0.0
     private var crop = (left: 0.0, top: 0.0, wv: 1.0, hv: 1.0)
@@ -701,9 +788,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     /// Keep the camera open while another app (a call) has it on, to watch for a raised hand.
-    /// Vision's horizon readings (degrees, positive = rises to the right) for about `secs`
-    /// seconds of picture, turning the camera on if it's off.
-    func measureHorizon(_ secs: Double, _ done: @escaping ([Double]) -> Void) {
+    /// Readings of how far the picture is turned (from vertical edges, and Vision's horizon
+    /// guess; degrees, positive = rises to the right) for about `secs` seconds of picture,
+    /// turning the camera on if it's off.
+    func measureLevel(_ secs: Double, _ done: @escaping ([LevelRead]) -> Void) {
         queue.async {
             self.horizonToken += 1
             let token = self.horizonToken
@@ -720,7 +808,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private func finishHorizon() {
         guard let done = horizonDone else { return }
         horizonDone = nil
-        debugLog("horizon readings: " + horizonReads.map { String(format: "%+.1f", $0) }.joined(separator: " "))
+        debugLog("level readings (vertical edges / horizon): " + horizonReads.map {
+            String(format: "%@ (%d) / %@", $0.lean.map { String(format: "%+.1f", $0) } ?? "–", $0.n,
+                   $0.horizon.map { String(format: "%+.1f", $0) } ?? "–")
+        }.joined(separator: ", "))
         done(horizonReads)
         stopIfUnused()
     }
@@ -857,11 +948,15 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
         if horizonDone != nil {
             if horizonUntil == 0 { horizonUntil = now + horizonFor }
-            if now - lastHorizonRead >= 0.15 {
+            if now - lastHorizonRead >= 0.2 {
                 lastHorizonRead = now
                 let h = VNDetectHorizonRequest()
                 try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([h])
-                if let a = h.results?.first?.angle { horizonReads.append(Double(a) * 180 / .pi) }
+                let edges = Level.edges(pic)
+                let t = Level.tilt(edges, aspect: pic.extent.width / max(1, pic.extent.height))
+                horizonReads.append(LevelRead(lean: t?.deg, n: t?.n ?? 0,
+                                              horizon: h.results?.first.map { -Double($0.angle) * 180 / .pi }))
+                if debugOn { dbg.edges = edges }
             }
             if now >= horizonUntil { finishHorizon() }
         }
@@ -964,9 +1059,21 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 let h = VNDetectHorizonRequest()
                 try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([h])
                 if let a = h.results?.first?.angle {
-                    let deg = Double(a) * 180 / .pi
+                    // Vision's angle has the opposite sign to "rises to the right" here.
+                    let deg = -Double(a) * 180 / .pi
                     dbg.horizon = dbg.horizon.map { $0 * 0.5 + deg * 0.5 } ?? deg
                 } else { dbg.horizon = nil }
+            }
+            // The straight edges, twice a second (Find the horizon draws its own).
+            if horizonDone == nil && now - lastEdges >= 0.5 {
+                lastEdges = now
+                let t0 = CACurrentMediaTime()
+                dbg.edges = Level.edges(pic)
+                dbg.edgeMs = (CACurrentMediaTime() - t0) * 1000
+                if let t = Level.tilt(dbg.edges, aspect: pic.extent.width / max(1, pic.extent.height)) {
+                    dbg.lean = dbg.lean.map { $0 * 0.5 + t.deg * 0.5 } ?? t.deg
+                    dbg.leanCount = t.n
+                } else { dbg.lean = nil; dbg.leanCount = 0 }
             }
             publishDebug(px, now, state, seen != nil)
         }
@@ -1167,8 +1274,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         DispatchQueue.main.async { self.onDebug?(d) }
         if now - lastDebugLog > 1 {
             lastDebugLog = now
-            debugLog(String(format: "debug: %@ | horizon %@ | faces %d (%@) | box %@ | ex %@ | speed %.1f/%.1f | %.0f looks/s, face %.0f ms | hands: %@",
-                            state, d.horizon.map { String(format: "%+.1f°", $0) } ?? "-",
+            debugLog(String(format: "debug: %@ | tilt from verticals %@ (%d edges, %@ ms) | horizon %@ | faces %d (%@) | box %@ | ex %@ | speed %.1f/%.1f | %.0f looks/s, face %.0f ms | hands: %@",
+                            state, d.lean.map { String(format: "%+.1f°", $0) } ?? "-", d.leanCount,
+                            d.edgeMs.map { String(format: "%.0f", $0) } ?? "-",
+                            d.horizon.map { String(format: "%+.1f°", $0) } ?? "-",
                             d.faces.count, fresh ? "seen" : "not seen",
                             d.face.map { String(format: "x %.2f y %.2f w %.2f h %.2f", $0.minX, $0.minY, $0.width, $0.height) } ?? "-",
                             d.ex.map { String(format: "%+.2f", $0) } ?? "-", d.vpan, d.vtilt, d.looks, d.faceMs,
@@ -1986,6 +2095,22 @@ struct DebugView: View {
             var mid = Path()
             mid.move(to: CGPoint(x: 0, y: s.height / 2)); mid.addLine(to: CGPoint(x: s.width, y: s.height / 2))
             c.stroke(mid, with: .color(.white.opacity(0.7)), lineWidth: 1)
+            // The straight edges it found: magenta ones are the vertical ones that set the tilt.
+            var vert = Path(), other = Path()
+            for e in d.edges {
+                if e.vertical { vert.move(to: P(e.a)); vert.addLine(to: P(e.b)) }
+                else { other.move(to: P(e.a)); other.addLine(to: P(e.b)) }
+            }
+            c.stroke(other, with: .color(.white.opacity(0.35)), lineWidth: 1)
+            c.stroke(vert, with: .color(Color(red: 1, green: 0.25, blue: 0.85)), lineWidth: 2)
+            // A true vertical turned by the measured tilt, through the middle.
+            if let t = d.lean {
+                let a = t * .pi / 180, r = s.height * 0.45, cx = s.width / 2, cy = s.height / 2
+                var l = Path()
+                l.move(to: CGPoint(x: cx + sin(a) * r, y: cy + cos(a) * r))
+                l.addLine(to: CGPoint(x: cx - sin(a) * r, y: cy - cos(a) * r))
+                c.stroke(l, with: .color(Color(red: 1, green: 0.25, blue: 0.85)), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            }
             // Vision's guess at the room's horizon, through the middle.
             if let h = d.horizon {
                 let a = h * .pi / 180, r = s.width * 0.42, cx = s.width / 2, cy = s.height / 2
@@ -2093,20 +2218,25 @@ struct DebugView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Level").font(.system(size: 11, weight: .semibold))
                     Toggle("Level grid", isOn: $grid).toggleStyle(.switch).controlSize(.mini)
-                    row("picture tilt", d.horizon.map { abs($0) < 0.5 ? "level" :
+                    row("picture tilt", d.lean.map { abs($0) < 0.5 ? "level" :
                         String(format: "%.1f° %@", abs($0), $0 > 0 ? "up to the right" : "down to the right") } ?? "can't tell")
-                    row("horizon setting", m.state.map { "\(Int($0.roll))°" } ?? "–")
+                    row("vertical edges", d.leanCount > 0 ? "\(d.leanCount) agree" : "too few")
+                    row("Vision's horizon", d.horizon.map { String(format: "%+.1f°", $0) } ?? "–")
+                    if let ms = d.edgeMs { row("edge look", String(format: "%.0f ms, 2 a second", ms)) }
+                    row("horizon setting", m.state.map { "\(Int($0.roll))° (level: \(m.levelRoll)°)" } ?? "–")
+                    Button(m.levelling ?? "Find the horizon") { m.findHorizon() }
+                        .disabled(m.levelling != nil || m.state == nil).controlSize(.small)
                     HStack(spacing: 6) {
-                        Button(m.levelling ?? "Find the horizon") { m.findHorizon() }
-                            .disabled(m.levelling != nil || m.state == nil)
+                        Button("Re-centre") { m.recentre() }
                         Button("Reset to 0°") {
+                            m.levelRoll = 0
                             m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0])
-                        }.disabled(m.levelling != nil)
-                    }.controlSize(.small)
+                        }
+                    }.controlSize(.small).disabled(m.levelling != nil)
                     if let r = m.levelResult {
                         Text(r).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text("Cyan line: Vision's guess at the room's horizon, from the straight lines it sees in the picture (not your face, since heads tilt). An estimate: shelves, walls seen at an angle and the wide lens can fool it, so it changes as the camera turns. Find the horizon turns the camera a little left and right and averages, which cancels most of that out, then sets the horizon. Check against a door frame in the middle of the picture.")
+                    Text("With Level grid on: magenta lines are the vertical edges it found (door frames, furniture, corners), and the dashed magenta line is a true vertical as the camera sees it. Vertical edges stay vertical wherever the camera points, unlike horizontal ones, which slant with perspective. Cyan: Vision's own horizon guess, for comparison. Find the horizon zooms out, focuses far, looks ahead and a little either side with the camera level, and straightens the horizon until it's within half a degree. Re-centre points straight ahead and goes back to that setting; Reset to 0° forgets it.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 4) {
