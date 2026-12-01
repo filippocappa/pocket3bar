@@ -2633,6 +2633,8 @@ struct RoomCloud {
     let id = UUID()
     var xyz: [Float] = [], rgb: [Float] = []
     var view: [UInt8] = []     // which view each point came from
+    var ceil: [Bool] = []      // per point: the ceiling (shown or hidden as a whole)
+    var lines: [(SIMD3<Float>, SIMD3<Float>)] = []   // the straight edges that aren't vertical, ends in the room
     var box: [SIMD2<Float>] = []   // the room's outline from above (x, z), when one was found
     var edgeXYZ: [Float] = [], edgeRGB: [Float] = []
     var note = ""
@@ -2658,6 +2660,9 @@ struct RoomCloud {
         if view.count == count {
             view = stride(from: 0, to: xyz.count, by: 3).compactMap { r(xyz, $0) <= cap ? view[$0 / 3] : nil }
         }
+        if ceil.count == count {
+            ceil = stride(from: 0, to: xyz.count, by: 3).compactMap { r(xyz, $0) <= cap ? ceil[$0 / 3] : nil }
+        }
         if let w = wallish, w.count == count {
             wallish = stride(from: 0, to: xyz.count, by: 3).compactMap { r(xyz, $0) <= cap ? w[$0 / 3] : nil }
         }
@@ -2676,6 +2681,7 @@ final class Room: ObservableObject {
     @Published var status: String?
     @Published var busy = false
     @Published var show3D = false
+    @Published var showCeiling = false
 }
 
 /// The camera's view across the whole frame's width: about 79°, from how well neighbouring
@@ -2748,6 +2754,7 @@ enum Depth {
         var d: [Float], w: Int, h: Int, rect: CGRect
         var flat: [Bool] = []    // a level surface (floor, desk, bed, ceiling), from the model's normals
         var edgeOn: [Bool] = []  // a surface seen almost side-on: its depth smears out along the view
+        var facesDown: [Bool] = []   // a surface facing down: the ceiling (sloping here) and beams' undersides
         /// At (u, v), 0–1 across the picture, top-left origin.
         func at(_ u: Double, _ v: Double) -> Float? {
             let x = Int(rect.minX + u * rect.width), y = Int(rect.minY + v * rect.height)
@@ -2792,7 +2799,7 @@ enum Depth {
         } }
         guard den > 0, scale > 0 else { return nil }
         let t = num / den
-        var d = [Float](repeating: 0, count: W * H), flat = [Bool](repeating: false, count: W * H), edgeOn = flat
+        var d = [Float](repeating: 0, count: W * H), flat = [Bool](repeating: false, count: W * H), edgeOn = flat, down = flat
         // Normals are x right, y down, z ahead of the camera; up in the room is −y tipped by the tilt.
         let N = nm.dataPointer.assumingMemoryBound(to: Float16.self), ns = nm.strides.map(\.intValue)
         let cp = Float(cos(pitch)), sp = Float(sin(pitch))
@@ -2803,11 +2810,12 @@ enum Depth {
             let nx = Float(N[o]), ny = Float(N[o + ns[3]]), nz = Float(N[o + 2 * ns[3]])
             let up = -cp * ny + sp * nz
             flat[y * W + x] = abs(up) > 0.9
+            down[y * W + x] = up < -0.5
             let a = Float(xn(x)), b = Float(yn(y))
             edgeOn[y * W + x] = abs(nx * a + ny * b + nz) < 0.2 * (a * a + b * b + 1).squareRoot() * (nx * nx + ny * ny + nz * nz).squareRoot()
         } }
         var m = Map(d: d, w: W, h: H, rect: CGRect(x: -x0 * k, y: 0, width: Double(img.width) * k, height: Double(H)))
-        m.flat = flat; m.edgeOn = edgeOn
+        m.flat = flat; m.edgeOn = edgeOn; m.facesDown = down
         return m
     }
 
@@ -3190,7 +3198,9 @@ enum Depth {
                     }
                     out.xyz += [Float(p.x), Float(p.y), Float(p.z)]
                     out.view.append(UInt8(k))
-                    wallish.append(r.y > 0.12 && !m.flat[i] && !v.isPerson(u, y))
+                    let ceiling = m.facesDown[i] && p.y > 0.2
+                    out.ceil.append(ceiling)
+                    wallish.append(r.y > 0.12 && !m.flat[i] && !ceiling && !v.isPerson(u, y))
                     let ci = (min(h - 1, Int(y * Double(h))) * w + min(w - 1, Int(u * Double(w)))) * 4
                     out.rgb += [Float(v.rgb[ci]) / 255, Float(v.rgb[ci + 1]) / 255, Float(v.rgb[ci + 2]) / 255]
                 }
@@ -3199,6 +3209,16 @@ enum Depth {
             for e in v.s.edges {
                 let n = max(2, Int(hypot(Double(e.b.x - e.a.x) * m.rect.width, Double(e.b.y - e.a.y) * m.rect.height)))
                 guard owners(ray(v, Double(e.a.x + e.b.x) / 2, Double(e.a.y + e.b.y) / 2)).0 == k else { continue }
+                var along: [SIMD3<Float>] = []
+                defer {
+                    // Its two ends, each the middle of its last quarter (single pixels are noisy).
+                    if !e.vertical, along.count >= 8 {
+                        let q = along.count / 4
+                        let a = along[..<q].reduce(SIMD3<Float>(0, 0, 0), +) / Float(q)
+                        let b = along[(along.count - q)...].reduce(SIMD3<Float>(0, 0, 0), +) / Float(q)
+                        out.lines.append((a, b))
+                    }
+                }
                 for t in 0...n {
                     let f = Double(t) / Double(n)
                     let u = Double(e.a.x) + Double(e.b.x - e.a.x) * f, y = Double(e.a.y) + Double(e.b.y - e.a.y) * f
@@ -3210,13 +3230,14 @@ enum Depth {
                     let inv = v.k * best
                     guard inv > 0.12 else { continue }
                     let q = ray(v, u, y) * Double(1 / inv) * 0.985   // just in front of the surface, so it isn't hidden in it
+                    along.append(SIMD3(Float(q.x), Float(q.y), Float(q.z)))
                     out.edgeXYZ += [Float(q.x), Float(q.y), Float(q.z)]
                     out.edgeRGB += e.vertical ? [1, 0.1, 0.9] : [0.1, 0.95, 1]
                 }
             }
         }
         out.trimFar(wallish: &wallish)
-        let layout = squareUp(&out, wallish)
+        let layout = squareUp(&out, wallish, floor: floorH.map { Float($0) })
         out.note += "; " + layout
         if let h = floorH {
             out.floor = Float(h)
@@ -3233,7 +3254,7 @@ enum Depth {
     /// wall points up) and the wall on each side, and draw that box. MoGe's walls are straight
     /// already, so the points stay where they are (pulling them onto the box flattened the
     /// recess). A side the camera never saw is closed where the other walls end, drawn dashed.
-    static func squareUp(_ out: inout RoomCloud, _ wallish: [Bool]) -> String {
+    static func squareUp(_ out: inout RoomCloud, _ wallish: [Bool], floor floorDepth: Float? = nil) -> String {
         var P: [SIMD2<Float>] = []
         for i in stride(from: 0, to: min(wallish.count, out.count), by: 2) where wallish[i] {
             P.append(SIMD2(out.xyz[3 * i], out.xyz[3 * i + 2]))
@@ -3257,11 +3278,36 @@ enum Depth {
             let score = (ha + hb).reduce(0.0) { $0 + Double($1 * $1) }
             if score > best.score { best = (score, deg) }
         }
+        // Better still, the straight level edges: skirting, door tops, where wall meets roof,
+        // beams, furniture. Nearly all of them run along one wall or the other, and each is
+        // a sharp line where the wall points are a blur.
+        let level = out.lines.compactMap { l -> (SIMD2<Float>, SIMD2<Float>, Float)? in
+            let pa = SIMD2(l.0.x, l.0.z), pb = SIMD2(l.1.x, l.1.z), len = simd_distance(pa, pb)
+            guard len >= 0.3, len < 6, abs(l.0.y - l.1.y) < 0.25 * len else { return nil }
+            return (pa, pb, len)
+        }
+        var lineHist = [Float](repeating: 0, count: 180)   // half degrees, 0–90
+        for (pa, pb, len) in level {
+            var deg = atan2(pb.y - pa.y, pb.x - pa.x) * 180 / .pi
+            deg = deg.truncatingRemainder(dividingBy: 90); if deg < 0 { deg += 90 }
+            lineHist[min(179, Int(deg * 2))] += len
+        }
+        let lineLen = lineHist.reduce(0, +), wallsSay = best.deg
+        if lineLen >= 4 {
+            let wide = (0..<180).map { b in (-3...3).reduce(Float(0)) { $0 + lineHist[(b + $1 + 180) % 180] } }
+            let peak = wide.indices.max { wide[$0] < wide[$1] }!
+            // The middle of what's near the peak (going round at 0/90).
+            var sum: Float = 0, wsum: Float = 0
+            for j in -6...6 { let w = lineHist[(peak + j + 180) % 180]; sum += w * Float(peak + j); wsum += w }
+            var deg = (sum / max(wsum, 1e-6) + 0.25) / 2
+            deg = deg.truncatingRemainder(dividingBy: 90); if deg < 0 { deg += 90 }
+            best.deg = deg
+        }
         let c = cos(best.deg * .pi / 180), s = sin(best.deg * .pi / 180)
         let A = P.map { SIMD2($0.x * c + $0.y * s, -$0.x * s + $0.y * c) }
         // 2. The wall on each side: the busiest line among the further half of what that side sees.
         //    Sides: +a, -a, +b, -b.
-        var wall = [Float](repeating: 0, count: 4), seen = [Bool](repeating: false, count: 4)
+        var wall = [Float](repeating: 0, count: 4), seen = [Bool](repeating: false, count: 4), snapped = seen
         for side in 0..<4 {
             let axis = side < 2 ? 0 : 1, sign: Float = side % 2 == 0 ? 1 : -1
             let t = A.compactMap { q -> Float? in
@@ -3280,6 +3326,21 @@ enum Depth {
                     if cnt > top.cnt { top = (cnt, i) }
                 }
                 wall[side] = (Float(top.at) + 0.5) * w; seen[side] = true
+                // Then onto the lines that run along that wall near there, if there are enough:
+                // the middle of them, by length.
+                var near: [(Float, Float)] = []
+                for (pa, pb, len) in level {
+                    let qa = SIMD2(pa.x * c + pa.y * s, -pa.x * s + pa.y * c), qb = SIMD2(pb.x * c + pb.y * s, -pb.x * s + pb.y * c)
+                    guard abs(qa[axis] - qb[axis]) < 0.14 * len else { continue }   // along the wall, within 8°
+                    let at = sign * (qa[axis] + qb[axis]) / 2
+                    if abs(at - wall[side]) < 0.35 { near.append((at, len)) }
+                }
+                let total = near.reduce(0) { $0 + $1.1 }
+                if total >= 0.8 {
+                    near.sort { $0.0 < $1.0 }
+                    var acc: Float = 0
+                    for (at, len) in near { acc += len; if acc >= total / 2 { wall[side] = at; snapped[side] = true; break } }
+                }
             } else {
                 // Never seen: close the room where the walls either side of it end.
                 wall[side] = max(0.25, half.isEmpty ? 0.25 : half[half.count * 98 / 100])
@@ -3330,7 +3391,7 @@ enum Depth {
         // 4. The box itself, in yellow: floor and ceiling outline and the four corners. Sides
         //    never seen are dashed.
         let ys = stride(from: 1, to: out.xyz.count, by: 3 * 7).map { out.xyz[$0] }.sorted()
-        let y0 = ys[ys.count * 3 / 100], y1 = ys[ys.count * 97 / 100]
+        let y0 = floorDepth.map { -$0 } ?? ys[ys.count * 3 / 100], y1 = ys[ys.count * 97 / 100]
         let cornersA: [SIMD2<Float>] = [SIMD2(wall[0], wall[2]), SIMD2(-wall[1], wall[2]), SIMD2(-wall[1], -wall[3]), SIMD2(wall[0], -wall[3])]
         let corners = cornersA.map { SIMD2($0.x * c - $0.y * s, $0.x * s + $0.y * c) }
         out.box = corners
@@ -3350,8 +3411,9 @@ enum Depth {
             line(SIMD3(a.x, y0, a.y), SIMD3(a.x, y1, a.y), dashed: false)
         }
         let size = (wall[0] + wall[1], wall[2] + wall[3])
-        return String(format: "box %.1f × %.1f m turned %.1f°, sides seen %@, %d/360 directions on the box",
-                      size.0, size.1, best.deg, seen.map { $0 ? "y" : "n" }.joined(), known.count)
+        return String(format: "box %.1f × %.1f m turned %.1f° (walls alone say %.1f°, %.0f m of level lines), sides seen %@, on lines %@, %d/360 directions on the box",
+                      size.0, size.1, best.deg, wallsSay, lineLen, seen.map { $0 ? "y" : "n" }.joined(),
+                      snapped.map { $0 ? "y" : "n" }.joined(), known.count)
     }
 
     /// The room from above (only what's above the camera, so walls rather than furniture),
@@ -3418,40 +3480,64 @@ enum Depth {
 struct RoomMap: View {
     let stops: [ScanStop]
     var onPoint: ((_ pan: Double, _ tilt: Double) -> Void)?
-    /// Where things go: degrees of pan across, each view as wide as the frame sees.
+    /// Every picture where it looks: pan across, tilt up, in degrees. Each ring of the scan is a
+    /// row, and each picture shows the part nearest its own middle. (Looking up, a picture
+    /// spans more pan, so it's drawn wider.)
+    struct Cell { let s: ScanStop, frame: CGRect, clip: CGRect }
     struct Layout {
-        let fov: Double, lo: Double, hi: Double, aspect: Double, k: Double, x0: Double, top: Double, half: Double
+        let cells: [Cell], half: Double, aspect: Double
         init?(_ stops: [ScanStop], _ size: CGSize) {
-            guard let first = stops.first, let last = stops.last else { return nil }
-            half = first.half
-            fov = 2 * atan(first.half) * 180 / .pi
-            lo = first.pan - fov / 2; hi = last.pan + fov / 2
-            aspect = Double(first.image.height) / Double(first.image.width)
-            k = min(size.width / (hi - lo), size.height / (fov * aspect))   // points per degree
-            x0 = (size.width - (hi - lo) * k) / 2; top = (size.height - fov * aspect * k) / 2
+            guard let first = stops.first else { return nil }
+            let half = first.half, aspect = Double(first.image.height) / Double(first.image.width)
+            self.half = half; self.aspect = aspect
+            let vfov = 2 * atan(half * aspect) * 180 / .pi
+            func span(_ t: Double) -> Double { 2 * atan(half / max(0.3, cos(t * .pi / 180))) * 180 / .pi }
+            let rings = Dictionary(grouping: stops) { Int(($0.tilt / 10).rounded()) }.sorted { $0.key > $1.key }
+            let tilts = rings.map { r in r.value.map(\.tilt).reduce(0, +) / Double(r.value.count) }
+            let lo = stops.map { $0.pan - span($0.tilt) / 2 }.min()!, hi = stops.map { $0.pan + span($0.tilt) / 2 }.max()!
+            let top = tilts.first! + vfov / 2, bottom = tilts.last! - vfov / 2
+            let k = min(size.width / (hi - lo), size.height / (top - bottom))
+            let x0 = (size.width - (hi - lo) * k) / 2, y0 = (size.height - (top - bottom) * k) / 2
+            func X(_ pan: Double) -> Double { x0 + (pan - lo) * k }
+            func Y(_ tilt: Double) -> Double { y0 + (top - tilt) * k }
+            var cells: [Cell] = []
+            for (ri, ring) in rings.enumerated() {
+                let row = ring.value.sorted { $0.pan < $1.pan }, t = tilts[ri]
+                let up = ri == 0 ? top : (tilts[ri - 1] + t) / 2
+                let down = ri == rings.count - 1 ? bottom : (t + tilts[ri + 1]) / 2
+                for (i, s) in row.enumerated() {
+                    let w = span(s.tilt)
+                    let left = i == 0 ? s.pan - w / 2 : (row[i - 1].pan + s.pan) / 2
+                    let right = i == row.count - 1 ? s.pan + w / 2 : (s.pan + row[i + 1].pan) / 2
+                    let frame = CGRect(x: X(s.pan - w / 2), y: Y(s.tilt + vfov / 2), width: w * k, height: vfov * k)
+                    let clip = CGRect(x: X(left), y: Y(up), width: (right - left) * k, height: (up - down) * k)
+                    cells.append(Cell(s: s, frame: frame, clip: clip.intersection(frame)))
+                }
+            }
+            self.cells = cells
         }
-        /// The pan and tilt that look at a point of the map.
-        func aim(_ p: CGPoint, tilt0: Double) -> (Double, Double) {
-            let v = (p.y - top) / (fov * aspect * k)
-            return (lo + (p.x - x0) / k, tilt0 - atan((v - 0.5) * 2 * half * aspect) * 180 / .pi)
+        /// The pan and tilt that point the camera at a spot on the map: where that pixel of
+        /// that picture really looks, from the picture's own pan and tilt and the lens.
+        func aim(_ p: CGPoint) -> (pan: Double, tilt: Double)? {
+            guard let c = cells.first(where: { $0.clip.contains(p) }) else { return nil }
+            let u = (p.x - c.frame.minX) / c.frame.width, v = (p.y - c.frame.minY) / c.frame.height
+            let x = (u - 0.5) * 2 * half, up = -(v - 0.5) * 2 * half * aspect
+            let t = c.s.tilt * .pi / 180
+            let fy = up * cos(t) + sin(t), fz = cos(t) - up * sin(t)
+            return (c.s.pan + atan2(x, fz) * 180 / .pi, atan2(fy, (x * x + fz * fz).squareRoot()) * 180 / .pi)
         }
     }
     var body: some View {
         GeometryReader { g in
             Canvas { c, size in
                 guard let L = Layout(stops, size) else { return }
-                let (fov, lo, hi, aspect, k, x0, top) = (L.fov, L.lo, L.hi, L.aspect, L.k, L.x0, L.top)
-                for (i, s) in stops.enumerated() {
-                    // This view's share: halfway to its neighbours (all of the outer side at the ends).
-                    let left = i == 0 ? lo : (stops[i - 1].pan + s.pan) / 2
-                    let right = i == stops.count - 1 ? hi : (s.pan + stops[i + 1].pan) / 2
-                    let frame = CGRect(x: x0 + (s.pan - fov / 2 - lo) * k, y: top, width: fov * k, height: fov * aspect * k)
-                    let strip = CGRect(x: x0 + (left - lo) * k, y: top, width: (right - left) * k, height: frame.height)
+                for cell in L.cells {
+                    let frame = cell.frame
                     c.drawLayer { l in
-                        l.clip(to: Path(strip))
-                        l.draw(Image(decorative: s.image, scale: 1), in: frame)
+                        l.clip(to: Path(cell.clip))
+                        l.draw(Image(decorative: cell.s.image, scale: 1), in: frame)
                         var vert = Path(), other = Path()
-                        for e in s.edges {
+                        for e in cell.s.edges {
                             let a = CGPoint(x: frame.minX + e.a.x * frame.width, y: frame.minY + e.a.y * frame.height)
                             let b = CGPoint(x: frame.minX + e.b.x * frame.width, y: frame.minY + e.b.y * frame.height)
                             if e.vertical { vert.move(to: a); vert.addLine(to: b) } else { other.move(to: a); other.addLine(to: b) }
@@ -3464,9 +3550,9 @@ struct RoomMap: View {
             .frame(width: g.size.width, height: g.size.height)
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { p in
-                guard let L = Layout(stops, g.size) else { return }
-                let a = L.aim(p, tilt0: stops.first?.tilt ?? 0)
-                onPoint?(a.0, a.1)
+                guard let a = Layout(stops, g.size)?.aim(p) else { return }
+                debugLog(String(format: "room map: clicked (%.0f, %.0f) → pan %.1f°, tilt %.1f°", p.x, p.y, a.pan, a.tilt))
+                onPoint?(a.pan, a.tilt)
             }
             .help("Click to point the camera there")
         }
@@ -3476,7 +3562,8 @@ struct RoomMap: View {
 /// The 3D view: drag to turn it, scroll or pinch to zoom. The red dot is the camera.
 struct Room3D: NSViewRepresentable {
     let cloud: RoomCloud
-    final class Coordinator { var id: UUID? }
+    var showCeiling = false
+    final class Coordinator { var id: UUID?; var ceiling: SCNNode? }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> SCNView {
         let v = SCNView()
@@ -3487,10 +3574,23 @@ struct Room3D: NSViewRepresentable {
         return v
     }
     func updateNSView(_ v: SCNView, context: Context) {
+        context.coordinator.ceiling?.isHidden = !showCeiling
         guard context.coordinator.id != cloud.id else { return }
         context.coordinator.id = cloud.id
         let scene = SCNScene()
-        scene.rootNode.addChildNode(Room3D.points(cloud.xyz, cloud.rgb, size: 0.012, px: (1, 3)))
+        // The ceiling on its own, so it can be hidden: from above it's in the way of everything.
+        var rest: ([Float], [Float]) = ([], []), top: ([Float], [Float]) = ([], [])
+        let hasCeil = cloud.ceil.count == cloud.count
+        rest.0.reserveCapacity(cloud.xyz.count); rest.1.reserveCapacity(cloud.xyz.count)
+        for i in 0..<cloud.count {
+            let r = (3 * i)..<(3 * i + 3)
+            if hasCeil && cloud.ceil[i] { top.0 += cloud.xyz[r]; top.1 += cloud.rgb[r] } else { rest.0 += cloud.xyz[r]; rest.1 += cloud.rgb[r] }
+        }
+        scene.rootNode.addChildNode(Room3D.points(rest.0, rest.1, size: 0.012, px: (1, 3)))
+        let ceiling = Room3D.points(top.0, top.1, size: 0.012, px: (1, 3))
+        ceiling.isHidden = !showCeiling
+        context.coordinator.ceiling = ceiling
+        scene.rootNode.addChildNode(ceiling)
         scene.rootNode.addChildNode(Room3D.points(cloud.edgeXYZ, cloud.edgeRGB, size: 0.03, px: (2.5, 6)))
         let dot = SCNNode(geometry: SCNSphere(radius: 0.06))
         dot.geometry?.firstMaterial?.diffuse.contents = NSColor.systemRed
@@ -3567,6 +3667,7 @@ struct RoomView: View {
                     Text("3D").tag(true)
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 160)
+                if room.show3D { Toggle("Ceiling", isOn: $room.showCeiling).toggleStyle(.checkbox) }
                 Text(room.status ?? "The camera looks all the way round, zoomed out, and comes back. About half a minute.")
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
                 Spacer(minLength: 0)
@@ -3575,12 +3676,12 @@ struct RoomView: View {
             ZStack {
                 Color.black
                 if room.show3D {
-                    if let c = room.cloud { Room3D(cloud: c) }
+                    if let c = room.cloud { Room3D(cloud: c, showCeiling: room.showCeiling) }
                     else { Text("Scan the room, then Build 3D.").foregroundStyle(.white.opacity(0.7)) }
                 } else if room.stops.isEmpty {
                     Text("Nothing scanned yet.").foregroundStyle(.white.opacity(0.7))
                 } else {
-                    RoomMap(stops: room.stops.filter { abs($0.tilt) < 8 }) { pan, tilt in m.lookAt(pan: pan, tilt: tilt) }
+                    RoomMap(stops: room.stops) { pan, tilt in m.lookAt(pan: pan, tilt: tilt) }
                 }
             }
         }
@@ -3776,7 +3877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// One place for everything a shortcut or a pocket3bar:// link can do:
     ///   show, settings, follow, hold, free, track[/off], level, flip,
-    ///   shot/N, save/N, zoom/in, zoom/out, zoom/2.5
+    ///   shot/N, save/N, zoom/in, zoom/out, zoom/2.5, room/map, room/3d, room/ceiling
     func perform(_ action: String) {
         MainActor.assumeIsolated {
             let parts = action.lowercased().split(separator: "/").map(String.init)
@@ -3789,7 +3890,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case ("settings", _): openSettings()
             case ("debug", _): openDebug()
             case ("horizon", _): MainActor.assumeIsolated { model.findHorizon() }
-            case ("room", _): openRoom()
+            case ("room", let v):
+                openRoom()
+                if v == "map" { m.room.show3D = false } else if v == "3d" { m.room.show3D = true }
+                if v == "ceiling" { m.room.showCeiling.toggle() }
             case ("scan", _): openRoom(); m.scanRoom()
             case ("build3d", _): openRoom(); m.buildRoom3D()
             case ("follow", _), ("track", nil), ("track", "on"):
