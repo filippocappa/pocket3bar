@@ -3,139 +3,193 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pocket 3 Control</title>
+<title>Pocket3Bar</title>
 <style>
   :root {
-    --bg: #f4f4f2; --panel: #ffffff; --ink: #1c1c1a; --muted: #6b6b66; --line: #e2e1dc;
-    --accent: #2f6fde; --accent-ink: #fff; --ok: #1f8a4c; --warn: #b4572b; --pad: #efeeea;
+    color-scheme: light;
+    --bg: #f2f2f5; --tile: #ffffff; --ink: #1d1d1f; --muted: #6e6e73; --hair: rgba(0,0,0,.10);
+    --fill: rgba(0,0,0,.05); --fill2: rgba(0,0,0,.08); --knob: #ffffff;
+    --accent: #0a7aff; --ok: #2fa84f; --warn: #c9541e; --chip: rgba(0,0,0,.45);
   }
   @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-      --bg: #141413; --panel: #1e1e1c; --ink: #ecebe6; --muted: #9a9993; --line: #2e2e2b;
-      --accent: #5b8ff0; --accent-ink: #0d0d0c; --ok: #4cc07d; --warn: #e08a5c; --pad: #272725;
+    :root {
+      color-scheme: dark;
+      --bg: #1c1c1e; --tile: #2c2c2e; --ink: #f5f5f7; --muted: #98989d; --hair: rgba(255,255,255,.10);
+      --fill: rgba(255,255,255,.07); --fill2: rgba(255,255,255,.12); --knob: #636366;
+      --accent: #0a84ff; --ok: #32d74b; --warn: #ff9f0a;
     }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink);
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased;
          font: 14px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
-  main { max-width: 980px; margin: 0 auto; padding: 20px 16px 40px; display: grid; gap: 16px;
-         grid-template-columns: 1fr 320px; }
-  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
-  header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; }
-  h1 { font-size: 18px; margin: 0; font-weight: 600; }
-  .status { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 13px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 28px 24px 40px; display: flex; flex-direction: column; gap: 20px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .logo { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center;
+          background: linear-gradient(180deg, #f7f8fa, #dfe3ea); box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
+  .logo i { width: 14px; height: 14px; border-radius: 50%; background: #1f2630; box-shadow: 0 0 0 3px #c9cfd8; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; flex-grow: 1; }
+  .pill { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px;
+          background: var(--tile); box-shadow: 0 0 0 .5px var(--hair); font-size: 13px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
   .dot.on { background: var(--ok); }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
-  .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
-             margin: 0 0 12px; font-weight: 600; }
-  .preview { aspect-ratio: 16/9; background: #000; border-radius: 8px; overflow: hidden; position: relative;
-             display: grid; place-items: center; }
-  .preview video { width: 100%; height: 100%; object-fit: contain; }
-  .preview button { position: absolute; }
-  .readout { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px; }
-  .readout div { background: var(--pad); border-radius: 8px; padding: 8px 10px; }
-  .readout b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; font-weight: 600; }
-  .readout span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
-  .side { display: grid; gap: 16px; align-content: start; }
-  .dpad { display: grid; grid-template-columns: repeat(3, 64px); grid-template-rows: repeat(3, 64px);
-          gap: 6px; justify-content: center; }
-  button { font: inherit; color: var(--ink); background: var(--pad); border: 1px solid var(--line);
-           border-radius: 10px; cursor: pointer; padding: 8px 12px; user-select: none; -webkit-user-select: none; }
-  button:hover { border-color: var(--muted); }
-  button:active, button.pressed { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-  .dpad button { font-size: 20px; padding: 0; }
-  .dpad .mid { font-size: 11px; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; }
-  .row button { flex: 1; }
-  .hold-on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-  label.slider { display: grid; grid-template-columns: 48px 1fr 48px; gap: 10px; align-items: center; margin: 6px 0; }
-  label.slider span:last-child { text-align: right; font-variant-numeric: tabular-nums; }
-  input[type=range] { width: 100%; accent-color: var(--accent); }
-  .presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-  .presets button { padding: 10px 0; }
-  .presets button.empty { color: var(--muted); }
-  .hint { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
-  kbd { font: 11px ui-monospace, monospace; background: var(--pad); border: 1px solid var(--line);
-        border-radius: 4px; padding: 1px 4px; }
-  .preview canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-  .track-btn { width: 100%; padding: 12px; font-weight: 600; }
-  .track-btn.on { background: var(--ok); color: #fff; border-color: var(--ok); }
-  .track-btn.paused { background: var(--pad); border-color: var(--warn); color: var(--warn); }
-  .track-status { font-size: 13px; color: var(--muted); margin: 8px 0 0; min-height: 18px; }
-  .card.warn { border-color: var(--warn); }
-  .card.warn h2 { color: var(--warn); }
-  .card.warn p { margin: 0 0 8px; font-size: 13px; }
+  .cols { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
+  .main { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+  aside { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+  .card { padding: 18px; border-radius: 16px; background: var(--tile); box-shadow: 0 0 0 .5px var(--hair);
+          display: flex; flex-direction: column; gap: 16px; }
+  .card h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--muted); }
+
+  button { font: inherit; color: var(--ink); border: 0; cursor: pointer; user-select: none; -webkit-user-select: none; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   button:disabled { opacity: .4; cursor: not-allowed; }
-  /* scale: 0..40 degrees; near-the-end zone starts at 24 */
-  .err { color: var(--warn); font-size: 13px; min-height: 18px; }
+
+  .preview { position: relative; width: 100%; aspect-ratio: 16/9; border-radius: 16px; overflow: hidden;
+             background: #000; display: grid; place-items: center; }
+  .preview video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  .preview canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #startPreview { position: relative; padding: 10px 18px; border-radius: 999px; background: rgba(255,255,255,.14);
+                  color: #fff; font-weight: 500; backdrop-filter: blur(10px); }
+  #startPreview:hover { background: rgba(255,255,255,.22); }
+  .chip { position: absolute; top: 14px; display: flex; align-items: center; gap: 6px; padding: 5px 11px;
+          border-radius: 999px; background: var(--chip); color: #fff; font-size: 12px; font-weight: 500;
+          backdrop-filter: blur(10px); }
+  #modeChip { left: 14px; } #zoomChip { right: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; padding: 3px;
+         border-radius: 12px; background: var(--fill2); }
+  .seg button { height: 44px; border-radius: 10px; background: transparent; font-size: 14px; }
+  .seg button[aria-pressed="true"] { background: var(--tile); box-shadow: 0 1px 3px rgba(0,0,0,.15); font-weight: 600; }
+  .caption { margin: 0; font-size: 13px; color: var(--muted); min-height: 18px; }
+
+  .point { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+  .joy { position: relative; width: 136px; height: 136px; flex-shrink: 0; border-radius: 50%; background: var(--fill); }
+  .joy button { position: absolute; width: 44px; height: 44px; border-radius: 50%; background: transparent;
+                color: var(--muted); display: grid; place-items: center; }
+  .joy button:hover { color: var(--ink); }
+  .joy button.pressed { background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent); }
+  .joy [data-n="0,1"] { left: 46px; top: 2px; } .joy [data-n="0,-1"] { left: 46px; bottom: 2px; }
+  .joy [data-n="-1,0"] { left: 2px; top: 46px; } .joy [data-n="1,0"] { right: 2px; top: 46px; }
+  .joy #level { left: 52px; top: 52px; width: 32px; height: 32px; background: var(--knob);
+                box-shadow: 0 1px 4px rgba(0,0,0,.25); }
+  .acts { display: flex; flex-direction: column; gap: 8px; flex: 1 1 120px; }
+  .acts button { height: 40px; border-radius: 10px; font-size: 13px; font-weight: 500; background: var(--fill2); }
+  .acts .primary { background: var(--accent); color: #fff; font-weight: 600; }
+
+  .slider { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
+  .slider .top { display: flex; justify-content: space-between; align-items: baseline; }
+  .slider .top b { font-weight: 600; color: var(--ink); }
+  .slider .top button { background: none; padding: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .slider .top button:hover { color: var(--accent); }
+  input[type=range] { width: 100%; margin: 0; accent-color: var(--accent); }
+
+  .shots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .shots button { height: 44px; border-radius: 10px; background: var(--fill); font-size: 13px; font-weight: 500; }
+  .shots button.empty { background: transparent; border: 1px dashed var(--hair); color: var(--muted); font-weight: 400; }
+  .shots button:hover { background: var(--fill2); }
+  .note { margin: 0; font-size: 12px; color: var(--muted); }
+
+  details.card { display: block; }
+  details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); list-style: none; }
+  details summary::-webkit-details-marker { display: none; }
+  details summary::after { content: " ›"; }
+  details[open] summary::after { content: " ⌄"; }
+  details[open] .card-body { display: flex; flex-direction: column; gap: 14px; margin-top: 14px; }
+
+  .err { color: var(--warn); font-size: 13px; margin: 0; }
+  .err:empty { display: none; }
+  footer { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 12px; color: var(--muted); }
+  kbd { font-family: inherit; padding: 2px 6px; border-radius: 5px; background: var(--tile); box-shadow: 0 0 0 .5px var(--hair); }
+  @media (max-width: 480px) { .wrap { padding: 20px 16px 32px; } .seg button { font-size: 13px; } }
 </style>
 </head>
 <body>
-<main>
+<div class="wrap">
   <header>
-    <h1>Pocket 3 Control</h1>
-    <div class="status"><span class="dot" id="dot"></span><span id="conn">Connecting…</span></div>
+    <span class="logo" aria-hidden="true"><i></i></span>
+    <h1>Pocket3Bar</h1>
+    <span class="pill"><span class="dot" id="dot"></span><span id="conn">Connecting…</span></span>
   </header>
 
-  <section class="card">
-    <div class="preview" id="preview">
-      <video id="video" autoplay muted playsinline hidden></video>
-      <canvas id="overlay"></canvas>
-      <button id="startPreview">Show camera preview</button>
-    </div>
-    <div class="readout">
-      <div><span>Pan</span><b id="rPan">–</b></div>
-      <div><span>Tilt</span><b id="rTilt">–</b></div>
-      <div><span>Zoom</span><b id="rZoom">–</b></div>
-      <div><span>Roll</span><b id="rRoll">–</b></div>
-    </div>
-    <p class="err" id="err"></p>
-  </section>
-
-  <div class="side">
-    <section class="card">
-      <h2>Face tracking</h2>
-      <button id="trackBtn" class="track-btn" title="T">Tracking off</button>
-      <p class="track-status" id="trackStatus">Turn off ActiveTrack on the camera first, so the two don't fight.</p>
-      <label class="slider"><span>Pace</span><input type="range" id="pace" min="1" max="5" value="3"><span id="paceV">3</span></label>
-      <p class="hint">Moving the camera yourself (d-pad, keys, presets, Level, Hold) pauses tracking. Press <kbd>T</kbd> or click to resume.</p>
-    </section>
-
-    <section class="card">
-      <h2>Gimbal</h2>
-      <div class="dpad">
-        <span></span><button data-n="0,1" title="Tilt up (↑)">▲</button><span></span>
-        <button data-n="-1,0" title="Pan left (←)">◀</button>
-        <button class="mid" id="level" title="Level tilt (L)">LEVEL</button>
-        <button data-n="1,0" title="Pan right (→)">▶</button>
-        <span></span><button data-n="0,-1" title="Tilt down (↓)">▼</button><span></span>
+  <div class="cols">
+    <section class="main">
+      <div class="preview" id="preview">
+        <video id="video" autoplay muted playsinline hidden></video>
+        <canvas id="overlay"></canvas>
+        <span class="chip" id="modeChip" hidden><span class="dot" id="modeDot"></span><span id="modeText">–</span></span>
+        <span class="chip" id="zoomChip" hidden>1.0×</span>
+        <button id="startPreview">Show camera preview</button>
       </div>
-      <div class="row" style="margin-top:12px">
-        <button id="holdBtn" title="Space">Released</button>
-        <button id="flip" title="Turn between front and selfie (F)">Flip</button>
+      <div class="seg" role="group" aria-label="Framing">
+        <button id="mFollow" aria-pressed="false" title="T">Follow me</button>
+        <button id="mHold" aria-pressed="false" title="Space">Hold shot</button>
+        <button id="mFree" aria-pressed="false">Free</button>
       </div>
-      <label class="slider"><span>Speed</span><input type="range" id="speed" min="1" max="10" value="3"><span id="speedV">3°</span></label>
-      <p class="hint">While <b>Holding</b>, the camera stays where you point it. <b>Release</b> hands framing back to the camera's follow / tracking.</p>
-      <p class="hint"><b>Flip</b> turns the camera between front and selfie. Pan covers about −35° to 215°; the gimbal can't spin a full circle. Keep the camera body fairly upright: if it leans far forward, it can flip selfie to front on its own.</p>
+      <p class="caption" id="trackStatus"></p>
+      <p class="err" id="err"></p>
     </section>
 
-    <section class="card">
-      <h2>Lens</h2>
-      <label class="slider"><span>Zoom</span><input type="range" id="zoom" min="1" max="4" step="0.1" value="1"><span id="zoomV">1.0×</span></label>
-      <label class="slider"><span>Roll</span><input type="range" id="roll" min="-30" max="30" step="1" value="0"><span id="rollV">0°</span></label>
-      <div class="row"><button id="zoomReset">1×</button><button id="rollReset">Roll 0°</button></div>
-    </section>
+    <aside>
+      <div class="card">
+        <h2>Point the camera</h2>
+        <div class="point">
+          <div class="joy">
+            <button data-n="0,1" aria-label="Tilt up" title="Tilt up (↑)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
+            <button data-n="0,-1" aria-label="Tilt down" title="Tilt down (↓)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+            <button data-n="-1,0" aria-label="Pan left" title="Pan left (←)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+            <button data-n="1,0" aria-label="Pan right" title="Pan right (→)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+            <button id="level" aria-label="Level the tilt" title="Level the tilt, keep the direction"></button>
+          </div>
+          <div class="acts">
+            <button id="flip" class="primary" title="Turn between front and selfie (F)">Turn to selfie</button>
+            <button id="recentre" title="Straight ahead, tilt and horizon flat (L)">Level</button>
+          </div>
+        </div>
+        <label class="slider">
+          <span class="top"><b>Zoom</b><button type="button" id="zoomReset" title="Back to 1×"><span id="zoomV">1.0×</span></button></span>
+          <input type="range" id="zoom" min="1" max="4" step="0.1" value="1">
+        </label>
+        <label class="slider">
+          <span class="top"><b>Tilt horizon</b><button type="button" id="rollReset" title="Back to flat"><span id="rollV">0°</span></button></span>
+          <input type="range" id="roll" min="-30" max="30" step="1" value="0">
+        </label>
+      </div>
 
-    <section class="card">
-      <h2>Presets</h2>
-      <div class="presets" id="presets"></div>
-      <p class="hint">Click to recall · <kbd>⇧</kbd>+click or <kbd>⇧</kbd>+<kbd>1</kbd>–<kbd>4</kbd> to save current shot.</p>
-    </section>
+      <div class="card">
+        <h2>Saved shots</h2>
+        <div class="shots" id="presets"></div>
+        <p class="note"><kbd>⇧</kbd>-click a shot to replace it with the current one.</p>
+      </div>
 
-    <p class="hint">Keys: <kbd>←↑↓→</kbd> move · <kbd>+</kbd>/<kbd>−</kbd> zoom · <kbd>L</kbd> level · <kbd>F</kbd> flip · <kbd>Space</kbd> hold/release · <kbd>1</kbd>–<kbd>4</kbd> presets · <kbd>T</kbd> tracking</p>
+      <details class="card">
+        <summary>Settings</summary>
+        <div class="card-body">
+          <label class="slider">
+            <span class="top"><b>Step size</b><span id="speedV">3°</span></span>
+            <input type="range" id="speed" min="1" max="10" value="3">
+            <span>How far the camera turns per arrow press. Hold to keep turning.</span>
+          </label>
+          <label class="slider">
+            <span class="top"><b>Pace</b><span id="paceV">3</span></span>
+            <input type="range" id="pace" min="1" max="5" value="3">
+            <span>How fast Follow me catches up with you. Low is calmer, high keeps up with quick moves.</span>
+          </label>
+          <p class="note">Follow me here runs in this browser tab. Turn off ActiveTrack on the camera first, so the two don't fight.</p>
+        </div>
+      </details>
+    </aside>
   </div>
-</main>
+
+  <footer>
+    <span><kbd>← ↑ ↓ →</kbd> point</span>
+    <span><kbd>+ −</kbd> zoom</span>
+    <span><kbd>T</kbd> follow me</span>
+    <span><kbd>Space</kbd> hold / free</span>
+    <span><kbd>F</kbd> turn round</span>
+    <span><kbd>L</kbd> level</span>
+    <span><kbd>1–4</kbd> saved shots</span>
+  </footer>
+</div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -156,31 +210,56 @@ async function api(path, body) {
 
 function render(s) {
   S = s;
-  $("dot").classList.add("on"); $("conn").textContent = "Webcam mode · USB";
-  $("rPan").textContent = s.pan.toFixed(0) + "°";
-  $("rTilt").textContent = s.tilt.toFixed(0) + "°";
-  $("rZoom").textContent = s.zoom.toFixed(1) + "×";
-  $("rRoll").textContent = s.roll + "°";
+  $("dot").classList.add("on");
+  $("conn").textContent = "Connected · " + (s.pan > 90 ? "selfie side" : "front");
+  $("zoomChip").textContent = s.zoom.toFixed(1) + "×";
+  $("flip").textContent = s.pan > 90 ? "Turn to front" : "Turn to selfie";
   if (dragging !== "zoom") { $("zoom").value = s.zoom; $("zoomV").textContent = s.zoom.toFixed(1) + "×"; }
   if (dragging !== "roll") { $("roll").value = s.roll; $("rollV").textContent = s.roll + "°"; }
   $("zoom").min = s.ranges.zoom[0]; $("zoom").max = s.ranges.zoom[1];
   $("roll").min = s.ranges.roll[0]; $("roll").max = s.ranges.roll[1];
-  $("conn").textContent = "Webcam mode · USB · " + (s.facing === "selfie" ? "selfie" : "front-facing");
-  const hb = $("holdBtn");
-  hb.textContent = s.hold ? "Holding · click to release" : "Released · camera follows";
-  hb.classList.toggle("hold-on", s.hold);
+  renderMode();
   const p = $("presets"); p.innerHTML = "";
   for (let i = 1; i <= 4; i++) {
     const b = document.createElement("button"), has = s.presets[i];
-    b.textContent = has ? i : i + " ·"; b.className = has ? "" : "empty";
-    b.title = has ? `Pan ${has.pan.toFixed(0)}°, tilt ${has.tilt.toFixed(0)}°, ${has.zoom}×` : "Empty: shift+click to save";
+    b.textContent = has ? "Shot " + i : "+ Save as " + i; b.className = has ? "" : "empty";
+    b.title = has ? `Go to shot ${i}: pan ${has.pan.toFixed(0)}°, tilt ${has.tilt.toFixed(0)}°, ${has.zoom.toFixed(1)}× (⇧-click to replace)`
+                  : "Save the current shot here";
     b.onclick = (e) => preset(i, e.shiftKey);
     p.appendChild(b);
   }
 }
 
+// Framing: Follow me (face tracking in this tab), Hold shot (gimbal held), Free (released).
+const CAPTIONS = {
+  follow: "The page keeps your face in the middle of the shot.",
+  hold: "The camera stays exactly where you point it.",
+  free: "The camera moves on its own. Smoothest with the Pocket's own tracking.",
+};
+function mode() { return trackMode === "on" ? "follow" : S && S.hold ? "hold" : "free"; }
+function renderMode(note) {
+  const m = mode();
+  for (const [id, k] of [["mFollow", "follow"], ["mHold", "hold"], ["mFree", "free"]])
+    $(id).setAttribute("aria-pressed", String(m === k));
+  if (note !== undefined) trackNote = note;
+  $("trackStatus").textContent = m === "follow" ? (trackNote || CAPTIONS.follow) : (trackNote || CAPTIONS[m]);
+  const [txt, col] = m === "follow" ? [face ? "Following you" : "Looking for you", face ? "var(--ok)" : "#ffd60a"]
+                   : m === "hold" ? ["Holding the shot", "#0a84ff"] : ["Moving freely", "#98989d"];
+  $("modeText").textContent = txt; $("modeDot").style.background = col;
+}
+let trackNote = "";
+function setMode(m) {
+  if (m === "follow") return startFollow();
+  setTracking("off");
+  if (m === "hold" && S) api("/api/goto", { pan: S.pan, tilt: S.tilt });
+  if (m === "free") api("/api/release", {});
+}
+$("mFollow").onclick = () => mode() !== "follow" && setMode("follow");
+$("mHold").onclick = () => mode() !== "hold" && setMode("hold");
+$("mFree").onclick = () => mode() !== "free" && setMode("free");
+
 function preset(i, save) {
-  if (save) api("/api/preset/save", { slot: i });
+  if (save || !(S && S.presets[i])) api("/api/preset/save", { slot: i });
   else if (S && S.presets[i]) { pauseTracking(); api("/api/preset/recall", { slot: i }); }
 }
 
@@ -203,13 +282,16 @@ document.querySelectorAll("[data-n]").forEach((b) => {
   ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => b.addEventListener(ev, stopMove));
 });
 $("level").onclick = () => { pauseTracking(); api("/api/level", {}); };
+$("recentre").onclick = () => { pauseTracking(); api("/api/recentre", {}); };
 $("flip").onclick = () => { pauseTracking(); api("/api/flip", {}); };
-$("holdBtn").onclick = () => {
-  if (!S) return;
-  if (S.hold) { setTracking("off"); api("/api/release", {}); }
-  else { pauseTracking(); api("/api/goto", { pan: S.pan, tilt: S.tilt }); }
-};
-$("speed").oninput = (e) => ($("speedV").textContent = e.target.value + "°");
+
+// Step size and pace are remembered in this browser.
+for (const [k, fmt] of [["speed", (v) => v + "°"], ["pace", (v) => v]]) {
+  try { const v = localStorage.getItem("p3." + k); if (v) $(k).value = v; } catch {}
+  const show = () => ($(k + "V").textContent = fmt($(k).value));
+  show();
+  $(k).addEventListener("input", () => { show(); try { localStorage.setItem("p3." + k, $(k).value); } catch {} });
+}
 
 for (const k of ["zoom", "roll"]) {
   const el = $(k);
@@ -231,10 +313,10 @@ document.addEventListener("keydown", (e) => {
   if (e.repeat) return;
   if (e.key === "+" || e.key === "=") api("/api/zoom", { zoom: S.zoom + 0.2 });
   else if (e.key === "-" || e.key === "_") api("/api/zoom", { zoom: S.zoom - 0.2 });
-  else if (e.key === "l" || e.key === "L") api("/api/level", {});
-  else if (e.key === "f" || e.key === "F") { pauseTracking(); api("/api/flip", {}); }
-  else if (e.key === "t" || e.key === "T") $("trackBtn").click();
-  else if (e.key === " ") { e.preventDefault(); $("holdBtn").click(); }
+  else if (e.key === "l" || e.key === "L") $("recentre").click();
+  else if (e.key === "f" || e.key === "F") $("flip").click();
+  else if (e.key === "t" || e.key === "T") setMode(mode() === "follow" ? "hold" : "follow");
+  else if (e.key === " ") { e.preventDefault(); setMode(mode() === "hold" ? "free" : "hold"); }
   else if (/^Digit[1-4]$/.test(e.code)) preset(+e.code.slice(5), e.shiftKey);
 });
 document.addEventListener("keyup", (e) => { if (KEYS[e.key]) { held.delete(e.key); if (!held.size) stopMove(); } });
@@ -250,6 +332,7 @@ async function startPreview() {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { deviceId: { exact: osmo.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } } });
     $("video").srcObject = stream; $("video").hidden = false; $("startPreview").hidden = true;
+    $("modeChip").hidden = $("zoomChip").hidden = false;
     await new Promise((r) => ($("video").readyState >= 2 ? r() : ($("video").onloadeddata = r)));
     return true;
   } catch (e) { $("err").textContent = "Preview: " + e.message; return false; }
@@ -267,7 +350,7 @@ let movingX = false, movingY = false;          // deadzone hysteresis state
 
 async function loadDetector() {
   if (detector) return detector;
-  $("trackStatus").textContent = "Loading face detector…";
+  renderMode("Loading the face detector…");
   const { FaceDetector, FilesetResolver } = await import(MP + "/vision_bundle.mjs");
   const files = await FilesetResolver.forVisionTasks(MP + "/wasm");
   const opts = (delegate) => ({ baseOptions: { modelAssetPath: MODEL, delegate },
@@ -277,28 +360,22 @@ async function loadDetector() {
   return detector;
 }
 
-function setTracking(mode, note) {
-  trackMode = mode;
-  const b = $("trackBtn");
-  b.classList.toggle("on", mode === "on");
-  b.classList.toggle("paused", mode === "paused");
-  b.textContent = { off: "Tracking off", on: "Tracking on", paused: "Tracking paused · resume" }[mode];
-  $("trackStatus").textContent = note ?? (mode === "paused" ? "Paused because you moved the camera." :
-                                          mode === "off" ? "" : "Looking for a face…");
-  if (mode !== "on") glideStop();
-  if (mode === "off") { face = null; drawOverlay(); }
+function setTracking(m, note) {
+  trackMode = m;
+  if (m !== "on") glideStop();
+  if (m === "off") { face = null; drawOverlay(); }
+  renderMode(note ?? "");
 }
-function pauseTracking() { if (trackMode === "on") setTracking("paused"); }
+// Pointing the camera by hand ends Follow me; the camera then holds the new shot.
+function pauseTracking() { if (trackMode !== "off") setTracking("off"); }
 
-$("trackBtn").onclick = async () => {
-  if (trackMode === "on") return setTracking("off");
+async function startFollow() {
   if (!(await startPreview())) return;
   try { await loadDetector(); }
   catch (e) { return setTracking("off", "Could not load the face detector (needs internet once): " + e.message); }
   setTracking("on");
   if (!looping) { looping = true; requestAnimationFrame(trackFrame); }
-};
-$("pace").oninput = (e) => ($("paceV").textContent = e.target.value);
+}
 
 // Pick the face nearest the one we were following, else the biggest.
 function pickFace(dets, w, h) {
@@ -329,8 +406,7 @@ function trackFrame() {
     } else if (now - lastSeen > 800) face = null;
     drawOverlay();
     if (trackMode === "on") {
-      $("trackStatus").textContent = face ? "Following your face." :
-        "No face in view. Holding position.";
+      renderMode(face ? "" : "No face in view. Holding position.");
       if (face) { checkDirection(now); step(now); } else glideStop();
     }
   }

@@ -75,6 +75,16 @@ class GimbalTest(CameraTest):
         server.handle("/api/level", {})
         self.assertEqual(self.pantilt(), (5, 0))
 
+    def test_recentre_points_straight_ahead_on_the_same_side(self):
+        server.handle("/api/roll", {"roll": 12})
+        server.handle("/api/goto", {"pan": 30, "tilt": -20})
+        s = server.handle("/api/recentre", {})
+        self.assertEqual(self.pantilt(), (0, 0))
+        self.assertEqual(s["roll"], 0)
+        server.handle("/api/goto", {"pan": 150, "tilt": 10})
+        server.handle("/api/recentre", {})
+        self.assertEqual(self.pantilt(), (180, 0))
+
     def test_release_stops_holding(self):
         server.handle("/api/goto", {"pan": 5, "tilt": 0})
         s = server.handle("/api/release", {})

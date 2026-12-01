@@ -278,6 +278,12 @@ def handle(path, body):
     elif path == "/api/level":
         cur = gimbal.target or gimbal.position()
         gimbal.goto(cur[0], 0)
+    elif path == "/api/recentre":
+        # Straight ahead on the side it faces, tilt and horizon flat.
+        gimbal.ensure()
+        set_ctrl(ROLL, struct.pack("<h", 0))
+        cur = gimbal.target or gimbal.position()
+        gimbal.goto(180 if cur[0] > 90 else 0, 0)
     elif path == "/api/flip":
         gimbal.flip()
     elif path == "/api/zoom":
@@ -348,15 +354,17 @@ class Handler(BaseHTTPRequestHandler):
         self._api({})
 
     def do_POST(self):
+        # Read the body even when refusing it: answering with it unread makes the socket
+        # close with a reset, and the client sees an error instead of our status.
+        raw = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 65536))
         if not self._local():
             return
         # Requiring JSON means a cross-site page can't send this without a CORS preflight,
         # which we never approve.
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
             return self._send(415, {"error": "send JSON"})
-        n = int(self.headers.get("Content-Length") or 0)
         try:
-            body = json.loads(self.rfile.read(n) or b"{}")
+            body = json.loads(raw or b"{}")
         except ValueError:
             return self._send(400, {"error": "bad JSON"})
         self._api(body)
