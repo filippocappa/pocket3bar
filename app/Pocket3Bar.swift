@@ -256,7 +256,7 @@ final class Model: ObservableObject {
     /// "Scan the room": one whole frame every 25° across the pan range, zoomed out and focused
     /// far, with the straight edges in each. Then everything goes back as it was.
     func scanRoom() {
-        guard levelling == nil, !room.busy, let s0 = state else { return }
+        guard levelling == nil, !room.busy, !turnedAway, let s0 = state else { return }
         let wasFollowing = trackMode == .on, wasHolding = s0.hold
         if wasFollowing { setTracking(.off) }
         let home = (s0.target?[0] ?? s0.pan, s0.target?[1] ?? s0.tilt), zoom0 = s0.zoom
@@ -274,7 +274,9 @@ final class Model: ObservableObject {
         if abs(home.0 - hi) < abs(home.0 - lo) { pans.reverse(); top.reverse() }   // start at the nearer end
         let stopsAt: [(Double, Double)] = pans.map { ($0, 0) } + pans.reversed().map { ($0, -20) }
             + pans.map { ($0, 30) } + top.reversed().map { ($0, 60) }
-        room.busy = true; room.cloud = nil; room.show3D = false
+        // Kept, so a cancelled scan leaves the last one as it was.
+        let oldStops = room.stops, oldCloud = room.cloud, oldShow = room.show3D
+        room.busy = true; room.scanning = true; scanStop = nil; room.cloud = nil; room.show3D = false
         tracker.keepOpen(true)
         Task { @MainActor in
             room.status = "Zooming out…"
@@ -283,21 +285,22 @@ final class Model: ObservableObject {
             // of the room isn't, and one fixed focus left one of them blurred.
             await run("api/focus", ["auto": true])
             var got: [ScanStop] = []
-            for (i, (p, tilt)) in stopsAt.enumerated() {
+            for (i, (p, tilt)) in stopsAt.enumerated() where scanStop == nil {
                 room.status = "Looking round: \(i + 1) of \(stopsAt.count)…"
                 // Wait until it's really there (the first move can be most of a turn; "moving"
                 // can still say false just after the request), then let the picture settle.
                 // Check again after settling: once a stop meant for 190° was taken at 208°, which
                 // doubled everything at its joins. If it isn't there, send it again (twice at most).
                 var at = (p, tilt)
-                for attempt in 0..<3 {
+                for attempt in 0..<3 where scanStop == nil {
                     await run("api/goto", ["pan": p, "tilt": tilt])
                     let t0 = CACurrentMediaTime()
                     repeat {
                         try? await Task.sleep(nanoseconds: 250_000_000)
                         await run(nil)
                     } while ((state?.moving ?? false) || abs((state?.pan ?? p) - p) > 1.5 || abs((state?.tilt ?? tilt) - tilt) > 1.5)
-                        && CACurrentMediaTime() - t0 < 10
+                        && CACurrentMediaTime() - t0 < 10 && scanStop == nil
+                    if scanStop != nil { break }
                     let waited = CACurrentMediaTime() - t0
                     try? await Task.sleep(nanoseconds: 1_600_000_000)   // picture and focus settle
                     await run(nil)
@@ -305,6 +308,7 @@ final class Model: ObservableObject {
                     if abs(at.0 - p) <= 2 && abs(at.1 - tilt) <= 2 { break }
                     debugLog(String(format: "room scan: asked for %.0f°, still at %.1f° after %.1f s (try %d)", p, at.0, waited + 1.6, attempt + 1))
                 }
+                if scanStop != nil { break }
                 let t = tracker
                 let (img, edges) = await withCheckedContinuation { c in t.grab { c.resume(returning: ($0, $1)) } }
                 if let img {
@@ -313,11 +317,31 @@ final class Model: ObservableObject {
                 }
             }
             tracker.keepOpen(false)
+            let stopped = scanStop
+            scanStop = nil
             if zoom0 > 1.01 { await run("api/zoom", ["zoom": zoom0]) }
-            await run("api/goto", ["pan": home.0, "tilt": home.1])
-            if !wasHolding { await run("api/release") }
-            if wasFollowing { setTracking(.on) }
-            room.busy = false
+            if stopped == .manual {
+                // Pointed somewhere by hand: it stays there.
+            } else if stopped == .away {
+                // Turned away during the scan: straight up from where it is, and the way back
+                // is the shot from before the scan.
+                turnAway(back: (home.0, home.1, zoom0, wasFollowing, wasHolding))
+            } else {
+                await run("api/goto", ["pan": home.0, "tilt": home.1])
+                if !wasHolding { await run("api/release") }
+                if wasFollowing { setTracking(.on) }
+            }
+            room.busy = false; room.scanning = false
+            if stopped != nil {
+                room.stops = oldStops; room.cloud = oldCloud; room.show3D = oldShow
+                room.status = switch stopped! {
+                case .away: "Scan stopped: turned away. The last scan is kept."
+                case .manual: "Scan stopped: you pointed the camera. The last scan is kept."
+                case .cancel: "Scan cancelled, the camera went back. The last scan is kept."
+                }
+                debugLog("room scan: stopped after \(got.count) views (\(stopped!))")
+                return
+            }
             debugLog("room scan: \(got.count) views, " + got.map { String(format: "%.0f°/%.0f° (%d edges)", $0.pan, $0.tilt, $0.edges.count) }.joined(separator: ", "))
             if got.isEmpty { room.status = "No pictures came from the camera."; return }
             room.status = "\(got.count) views, \(got.reduce(0) { $0 + $1.edges.count }) straight edges."
@@ -547,17 +571,32 @@ final class Model: ObservableObject {
                 if b.following { setTracking(.on) } else if !b.holding { await run("api/release") }
             }
             debugLog("turned back")
+        } else if room.scanning {
+            scanStop = .away   // the scan stops at once and turns away itself
         } else {
-            beforeAway = (s.target?[0] ?? s.pan, s.target?[1] ?? s.tilt, s.zoom, trackMode == .on, s.hold)
-            turnedAway = true
-            pauseTracking()
-            start("point")
-            post("api/goto", ["pan": s.target?[0] ?? s.pan, "tilt": min(70, s.ranges.tilt[1])])
-            debugLog("turned away")
+            turnAway(back: (s.target?[0] ?? s.pan, s.target?[1] ?? s.tilt, s.zoom, trackMode == .on, s.hold))
         }
     }
+    private func turnAway(back: (pan: Double, tilt: Double, zoom: Double, following: Bool, holding: Bool)) {
+        guard let s = state else { return }
+        beforeAway = back
+        turnedAway = true
+        pauseTracking()
+        start("point")
+        post("api/goto", ["pan": s.target?[0] ?? s.pan, "tilt": min(70, s.ranges.tilt[1])])
+        debugLog("turned away")
+    }
+
+    /// Why a room scan stopped early: the Cancel button, Turn away, or pointing the camera.
+    enum ScanStopReason { case cancel, away, manual }
+    var scanStop: ScanStopReason?
+    func cancelScan() { if room.scanning, scanStop == nil { scanStop = .cancel; room.status = "Cancelling…" } }
     /// Pointing the camera some other way while turned away: forget the way back.
-    func forgetAway() { if beforeAway != nil { beforeAway = nil; turnedAway = false } }
+    /// Also stops a room scan: the camera stays where it was pointed.
+    func forgetAway() {
+        if beforeAway != nil { beforeAway = nil; turnedAway = false }
+        if room.scanning, scanStop == nil { scanStop = .manual }
+    }
 
     /// Keep my size: while following, zoom slowly so your face stays the size it was when
     /// Follow me started (or when you last set the zoom yourself).
@@ -2721,6 +2760,7 @@ final class Room: ObservableObject {
     @Published var cloud: RoomCloud?
     @Published var status: String?
     @Published var busy = false
+    @Published var scanning = false
     @Published var show3D = false
     @Published var showCeiling = false
 }
@@ -4112,7 +4152,13 @@ struct RoomView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Button("Scan the room") { m.scanRoom() }.disabled(room.busy || m.state == nil || m.levelling != nil)
+                if room.scanning {
+                    Button("Cancel scan") { m.cancelScan() }.keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Scan the room") { m.scanRoom() }
+                        .disabled(room.busy || m.state == nil || m.levelling != nil || m.turnedAway)
+                        .help(m.turnedAway ? "The camera is turned away: turn it back first." : "")
+                }
                 Button(Depth.ready ? "Build 3D" : "Build 3D (downloads 36 MB once)") { m.buildRoom3D() }
                     .disabled(room.busy || room.stops.isEmpty)
                 Picker("", selection: $room.show3D) {
@@ -4349,6 +4395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if v == "ceiling" { m.room.showCeiling.toggle() }
             case ("scan", _): openRoom(); m.scanRoom()
             case ("build3d", _): openRoom(); m.buildRoom3D()
+            case ("cancel-scan", _): m.cancelScan()
             case ("follow", _), ("track", nil), ("track", "on"):
                 m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video")
             case ("hold", _), ("track", "off"), ("track-off", _):
