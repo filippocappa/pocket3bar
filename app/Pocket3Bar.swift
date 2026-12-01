@@ -482,7 +482,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     // Degrees across the visible (16:9) picture, horizontally and vertically, at 1x zoom.
     private var spanX = 95.0, spanY = 53.0
     private var lastShape = ""    // smoothed midpoint between the pupils (normalized, top-left origin)
-    private var lastSeen = 0.0, lastStep = 0.0, lastUI = 0.0
+    private var lastSeen = 0.0, lastStep = 0.0, lastUI = 0.0, lastLook = 0.0
+    // When the face is turned away, the upper body keeps the pan going.
+    private var body: CGPoint?, bodySeen = 0.0, lastBodyLook = 0.0
     private var busy = false, gliding = false, movingX = false, movingY = false
     private var panSign = 1.0, badPan = 0
     private var pending: (ex: Double, t: Double)?
@@ -682,6 +684,12 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if shape != lastShape { lastShape = shape; debugLog("video \(shape): tracking in the centred 16:9 crop (\(Int(spanX))° × \(Int(spanY))°)") }
         let toView = { (p: CGPoint) in CGPoint(x: (Double(p.x) - left) / wv, y: (Double(p.y) - top) / hv) }
 
+        // Vision is the costly part. About 12 looks a second is plenty: the gimbal eases
+        // between speeds anyway, and it leaves the Mac (and its fans) alone.
+        let dt = now - lastLook
+        guard dt >= 0.08 else { return }
+        lastLook = now
+
         let req = VNDetectFaceLandmarksRequest()
         try? VNImageRequestHandler(cvPixelBuffer: px, options: [:]).perform([req])
         let found = (req.results ?? []).map { o -> (CGRect, CGPoint) in
@@ -692,8 +700,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             let eyeFull = Tracker.eyePoint(o) ?? CGPoint(x: full.midX, y: full.minY + full.height * 0.38)
             return (rect, toView(eyeFull))
         }
-        if let (f, e) = pick(found, now) {
-            let a = 0.35
+        let seen = pick(found, now)
+        if let (f, e) = seen {
+            let a = 1 - pow(0.65, min(dt, 0.5) * 30)   // same smoothing at any look rate
             if let p = face {
                 face = CGRect(x: p.minX + (f.minX - p.minX) * a, y: p.minY + (f.minY - p.minY) * a,
                               width: p.width + (f.width - p.width) * a, height: p.height + (f.height - p.height) * a)
@@ -702,18 +711,39 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             lastSeen = now
         } else if now - lastSeen > 0.8 { face = nil; eyes = nil }
 
+        // No face for a moment (looking away, or in profile): look for an upper body instead,
+        // a few times a second, and pan with it. Tilt stays put: a body says little about
+        // where the eyes are.
+        if seen == nil && mode == .on && now - lastSeen > 0.3 && now - lastBodyLook >= 0.2 {
+            lastBodyLook = now
+            let b = VNDetectHumanRectanglesRequest()
+            b.upperBodyOnly = true
+            try? VNImageRequestHandler(cvPixelBuffer: px, options: [:]).perform([b])
+            let ref = body?.x ?? eyes?.x ?? 0.5
+            if let o = (b.results ?? []).min(by: { abs($0.boundingBox.midX - ref) < abs($1.boundingBox.midX - ref) }) {
+                let p = toView(CGPoint(x: o.boundingBox.midX, y: 1 - o.boundingBox.maxY))
+                body = body.map { CGPoint(x: $0.x + (p.x - $0.x) * 0.5, y: p.y) } ?? p
+                bodySeen = now
+            }
+        }
+        if seen != nil || now - bodySeen > 0.6 { body = nil }
+
         if mode == .on {
-            if face != nil { checkDirection(now); step(now) } else { glideStop() }
+            if let e = eyes { checkDirection(now); step(now, aim: e, face: true, fresh: seen != nil) }
+            else if let b = body { step(now, aim: b, face: false, fresh: bodySeen == now) }
+            else { glideStop() }
         } else { glideStop() }
 
         if now - lastUI > 0.1 {
             lastUI = now
-            let f = face, e = eyes, m = mode
+            let f = face, e = eyes, m = mode, b = body != nil
             DispatchQueue.main.async {
                 guard let model = self.model else { return }
                 model.face = f
                 model.eyes = e
-                if m == .on { model.trackStatus = f != nil ? "Following your eyes." : "No face in view. Holding position." }
+                if m == .on {
+                    model.trackStatus = f != nil ? "Following your eyes." : b ? "Following you (face turned away)." : "No one in view. Holding position."
+                }
             }
         }
     }
@@ -743,21 +773,28 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     // Glide: speed proportional to how far the face is off-centre; the server eases it.
-    private func step(_ now: Double) {
-        guard let e = eyes, !busy, now - lastStep >= 0.1 else { return }
+    // `fresh` is false when this look missed: then keep going only if they were heading
+    // out of the picture, otherwise let the last speed run out (the server eases it off).
+    /// With `face` false the aim is the top of an upper body: pan only.
+    private func step(_ now: Double, aim e: CGPoint, face: Bool, fresh: Bool) {
+        guard !busy, now - lastStep >= 0.1 else { return }
         let ex = Double(e.x) - 0.5, ey = Double(e.y) - EYE_Y
+        if !fresh && abs(ex) < 0.3 && abs(ey) < 0.3 { return }
         let START = 0.05, STOP = 0.02
         movingX = abs(ex) > (movingX ? STOP : START)
-        movingY = abs(ey) > (movingY ? STOP : START * 1.3)
+        movingY = face && abs(ey) > (movingY ? STOP : START * 1.3)
         let gain = 0.8 + pace * 0.45, vmax = 12 + pace * 10   // pace 3: 2.15/s, up to 42 deg/s
-        let lim = { (x: Double) in max(-vmax, min(vmax, x)) }
-        let vpan = movingX ? panSign * lim(ex * (spanX / zoom) * gain) : 0
-        let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain) : 0
+        // Near the edge, hurry (up to 1.6x) so nobody walks out of the picture.
+        let boost = { (d: Double) in 1 + max(0, abs(d) - 0.25) * 3 }
+        let lim = { (x: Double, k: Double) in max(-vmax * k, min(vmax * k, x)) }
+        let bx = boost(ex), by = boost(ey)
+        let vpan = movingX ? panSign * lim(ex * (spanX / zoom) * gain * bx, bx) : 0
+        let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain * by, by) : 0
         if vpan == 0 && vtilt == 0 && !gliding { return }
         gliding = vpan != 0 || vtilt != 0
         lastStep = now
         busy = true
-        if vpan != 0 && pending == nil { pending = (ex, now) }
+        if face && vpan != 0 && pending == nil { pending = (ex, now) }
         API.send("api/glide", ["pan": vpan, "tilt": vtilt]) { [weak self] in self?.queue.async { self?.busy = false } }
     }
 

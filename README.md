@@ -12,7 +12,7 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 
 | | |
 | --- | --- |
-| **Framing** | Three modes: **Follow me** (face tracking), **Hold shot** (stays where you point it) and **Free** (the camera moves on its own) |
+| **Framing** | Three modes: **Follow me** (face tracking that keeps panning with your body when you look away, and hurries when you near the edge of the picture), **Hold shot** (stays where you point it) and **Free** (the camera moves on its own) |
 | **Gimbal** | DJI-style joystick (drag the knob; further out turns faster; double-click to straighten), **Level** (straight ahead, horizon flat), and turning between front and selfie |
 | **Lens** | Zoom 1–4× and **Tilt horizon** (roll; snaps to level when you slide back towards 0). Click a slider's name to reset it |
 | **Saved shots** | Four slots, each with a small picture of the shot. Click an empty one to save the current shot, click a saved one and the camera glides back to it (pan, tilt, zoom and horizon together, easing in and out). ⌥-click to replace, hover and click × (or right-click) to delete |
