@@ -508,6 +508,7 @@ final class Model: ObservableObject {
     private var beforeFollow: (pan: Double, tilt: Double, zoom: Double)?
 
     func setFraming(_ f: Framing) {
+        debugLog("framing: \(f) (was \(framing))")
         forgetAway()
         let wasFollowing = framing == .follow
         switch f {
@@ -653,6 +654,8 @@ final class Model: ObservableObject {
     private var joy: (x: Double, y: Double)?
     func joystick(_ x: Double, _ y: Double) {
         if joy == nil {
+            debugLog(String(format: "joystick: %+.2f, %+.2f from pan %.0f° tilt %.0f°%@", x, y, state?.pan ?? 0, state?.tilt ?? 0,
+                            trackMode == .on ? " (Follow me off)" : ""))
             forgetAway()
             pauseTracking()
             // .common: a default-mode timer doesn't fire while the mouse button is down.
@@ -735,14 +738,14 @@ final class Model: ObservableObject {
     var onHotkeysChange: (() -> Void)?
 
     /// Straight ahead, camera level, horizon at the setting Find the horizon found.
-    func recentre() { forgetAway(); start("level"); pauseTracking(); post("api/recentre", ["roll": levelRoll]) }
+    func recentre() { debugLog("level: straight ahead, horizon \(levelRoll)°"); forgetAway(); start("level"); pauseTracking(); post("api/recentre", ["roll": levelRoll]) }
     /// Double-click on the joystick, like on the Pocket itself. Waits a moment so the
     /// joystick's last glide reaches the server before the move.
     func joystickDoubleTap() {
         start("level")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.recentre() }
     }
-    func flip() { forgetAway(); start("flip"); pauseTracking(); post("api/flip") }
+    func flip() { debugLog("turn round from pan \(state.map { String(format: "%.0f°", $0.pan) } ?? "?")"); forgetAway(); start("flip"); pauseTracking(); post("api/flip") }
 
     /// Mark a tile action as under way; `arrived` clears it once the camera gets there.
     private func start(_ action: String) { busy = action; busySince = CACurrentMediaTime() }
@@ -2064,7 +2067,9 @@ struct PanelView: View {
                            in: s.ranges.roll[0]...max(s.ranges.roll[1], s.ranges.roll[0] + 1),
                            onEditingChanged: { editing in
                                if editing { m.rollSettleBy = nil }
-                               else { m.letGo(zoom: false); m.rollLast = nil; m.rollSnapped = false } })
+                               else {
+                                   debugLog("tilt horizon: \(Int(m.rollDraft ?? s.roll))°")
+                                   m.letGo(zoom: false); m.rollLast = nil; m.rollSnapped = false } })
                 }
             }
             .padding(.trailing, 8)

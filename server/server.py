@@ -136,6 +136,13 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+def note(msg):
+    """One line in Pocket3Bar-server.log, written at once (stdout is a file, so buffered)."""
+    import sys
+    sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    sys.stderr.flush()
+
+
 class Gimbal:
     def __init__(self):
         self.ranges = None
@@ -171,6 +178,8 @@ class Gimbal:
         self.ensure()
         pan = clamp(pan, *self.ranges["pan"])
         tilt = clamp(tilt, *self.ranges["tilt"])
+        if self.target and abs(pan - self.target[0]) > 90:
+            note(f"big turn: pan {self.target[0]:.0f} -> {pan:.0f}, tilt {tilt:.0f}")
         self.target, self.target_time = (pan, tilt), time.time()
         self.cmd_vel = self.vel = (0.0, 0.0)   # a direct move cancels any glide
         self.path = None
@@ -263,7 +272,10 @@ class Gimbal:
                     # stop holding, or we'd drag it back. Moves get time to arrive first.
                     if now - last_check > 1.0 and now - self.target_time > DRIFT_GRACE:
                         last_check = now
-                        if abs(self.position()[0] - self.target[0]) > DRIFT_LIMIT:
+                        at = self.position()
+                        if abs(at[0] - self.target[0]) > DRIFT_LIMIT:
+                            note(f"released: the camera is at pan {at[0]:.1f} tilt {at[1]:.1f}, "
+                                 f"held at {self.target[0]:.1f} {self.target[1]:.1f} (turned by hand?)")
                             self.release()
                             continue
                     path = self.path
@@ -397,6 +409,7 @@ def handle(path, body):
     elif path == "/api/nudge":
         gimbal.nudge(float(body.get("pan", 0)), float(body.get("tilt", 0)))
     elif path == "/api/release":
+        note("released: asked by the app")
         gimbal.release()
     elif path == "/api/level":
         cur = gimbal.target or gimbal.position()
