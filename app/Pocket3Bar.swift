@@ -5,10 +5,13 @@
 // going while the menu is closed. Pops open when another app (a meeting) turns the
 // camera on. `open pocket3bar://show` also pops the menu open.
 
+import Accelerate
 import AppKit
 import AVFoundation
 import CoreImage
+import CoreML
 import Carbon.HIToolbox
+import SceneKit
 import ServiceManagement
 import SwiftUI
 import Vision
@@ -37,6 +40,7 @@ struct CamState: Decodable {
     let pan: Double, tilt: Double, zoom: Double, roll: Double
     let hold: Bool
     let target: [Double]?   // where the gimbal is being held, if it is
+    let moving: Bool?
     let facing: String
     let ranges: Ranges
     let warning: String?   // the camera differs from the one Pocket3Bar was tested with
@@ -91,6 +95,10 @@ final class Model: ObservableObject {
     /// How quickly Follow me catches up with you (1 gentle … 5 quick).
     @Published var pace = UserDefaults.standard.object(forKey: "pace") as? Double ?? 3 {
         didSet { tracker.pace = pace; UserDefaults.standard.set(pace, forKey: "pace") }
+    }
+    /// Where Follow me puts your eyes, from the top of the picture (0.33 high … 0.50 middle).
+    @Published var eyeLine = UserDefaults.standard.object(forKey: "eyeLine") as? Double ?? 0.42 {
+        didSet { tracker.eyeLine = eyeLine; UserDefaults.standard.set(eyeLine, forKey: "eyeLine") }
     }
     /// Joystick top speed, 1 slow … 10 fast.
     @Published var speed = UserDefaults.standard.object(forKey: "joySpeed") as? Double ?? 5 {
@@ -239,6 +247,85 @@ final class Model: ObservableObject {
             debugLog("find horizon: " + result)
         }
     }
+    // MARK: Room view
+    let room = Room()
+    var onOpenRoom: (() -> Void)?
+
+    /// "Scan the room": one whole frame every 25° across the pan range, zoomed out and focused
+    /// far, with the straight edges in each. Then everything goes back as it was.
+    func scanRoom() {
+        guard levelling == nil, !room.busy, let s0 = state else { return }
+        let wasFollowing = trackMode == .on, wasHolding = s0.hold
+        if wasFollowing { setTracking(.off) }
+        let home = (s0.target?[0] ?? s0.pan, s0.target?[1] ?? s0.tilt), zoom0 = s0.zoom
+        let lo = s0.ranges.pan[0], hi = s0.ranges.pan[1]
+        var pans = Array(stride(from: lo, through: hi, by: 25))
+        if abs(home.0 - hi) < abs(home.0 - lo) { pans.reverse() }   // start at the nearer end
+        room.busy = true; room.cloud = nil; room.show3D = false
+        tracker.keepOpen(true)
+        Task { @MainActor in
+            room.status = "Zooming out…"
+            if zoom0 > 1.01 { await run("api/zoom", ["zoom": 1]) }
+            await run("api/focus", ["far": true])
+            var got: [ScanStop] = []
+            for (i, p) in pans.enumerated() {
+                room.status = "Looking round: \(i + 1) of \(pans.count)…"
+                await run("api/goto", ["pan": p, "tilt": 0])
+                // Wait until it's really there (the first move can be most of a turn; "moving"
+                // can still say false just after the request), then let the picture settle.
+                let t0 = CACurrentMediaTime()
+                repeat {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    await run(nil)
+                } while ((state?.moving ?? false) || abs((state?.pan ?? p) - p) > 1.5) && CACurrentMediaTime() - t0 < 10
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                let at = (state?.pan ?? p, state?.tilt ?? 0)
+                let t = tracker
+                let (img, edges) = await withCheckedContinuation { c in t.grab { c.resume(returning: ($0, $1)) } }
+                if let img {
+                    got.append(ScanStop(pan: at.0, tilt: at.1, image: img, edges: edges))
+                    room.stops = got.sorted { $0.pan < $1.pan }
+                }
+            }
+            tracker.keepOpen(false)
+            await run("api/focus", ["auto": true])
+            if zoom0 > 1.01 { await run("api/zoom", ["zoom": zoom0]) }
+            await run("api/goto", ["pan": home.0, "tilt": home.1])
+            if !wasHolding { await run("api/release") }
+            if wasFollowing { setTracking(.on) }
+            room.busy = false
+            debugLog("room scan: \(got.count) views, " + got.map { String(format: "%.0f° (%d edges)", $0.pan, $0.edges.count) }.joined(separator: ", "))
+            if got.isEmpty { room.status = "No pictures came from the camera."; return }
+            room.status = "\(got.count) views, \(got.reduce(0) { $0 + $1.edges.count }) straight edges."
+            if Depth.ready { buildRoom3D() }
+        }
+    }
+
+    /// The 3D view of the last scan: a depth model guesses how far each pixel is, and the views
+    /// are joined up where they overlap. The model is downloaded the first time (18 MB).
+    func buildRoom3D() {
+        guard !room.busy, !room.stops.isEmpty else { return }
+        room.busy = true
+        let stops = room.stops
+        Task { @MainActor in
+            do {
+                try await Depth.install { [weak self] s in self?.room.status = s }
+                room.status = "Working out the depth in \(stops.count) views…"
+                let t0 = CACurrentMediaTime()
+                let c = try await Task.detached(priority: .userInitiated) { try Depth.build(stops) }.value
+                room.cloud = c
+                room.show3D = true
+                room.status = "\(c.count / 1000)k points from \(stops.count) views. Drag to turn it, scroll to zoom. The distances are the model's guess, so the shape is right but not the size."
+                debugLog(String(format: "room 3D: %d points, %d edge points, %.1f s; scales %@", c.count, c.edgeCount,
+                                CACurrentMediaTime() - t0, c.note))
+            } catch {
+                room.status = "Couldn't build the 3D view: \(error.localizedDescription)"
+                debugLog("room 3D failed: \(error)")
+            }
+            room.busy = false
+        }
+    }
+
     @Published var autoOpen = UserDefaults.standard.object(forKey: "autoOpen") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoOpen, forKey: "autoOpen") }
     }
@@ -246,6 +333,7 @@ final class Model: ObservableObject {
     init() {
         tracker.model = self
         tracker.pace = pace
+        tracker.eyeLine = eyeLine
         tracker.gestures = gesturesOn
         tracker.onPalm = { [weak self] in Task { @MainActor in self?.onGesture?() } }
         _ = tracker.previewLayer
@@ -298,6 +386,7 @@ final class Model: ObservableObject {
                 tracker.zoom = s.zoom
                 loadThumbs(s)
                 arrived()
+                noteTiltLimit(s)
             }
             error = nil
             serverDown = false
@@ -464,6 +553,18 @@ final class Model: ObservableObject {
 
     /// Mark a tile action as under way; `arrived` clears it once the camera gets there.
     private func start(_ action: String) { busy = action; busySince = CACurrentMediaTime() }
+    /// If Follow me can't get your eyes to the eye line because the gimbal can't tilt any
+    /// further, say so in the log (at most every 30 s).
+    private var lastLimitNote = 0.0
+    private func noteTiltLimit(_ s: CamState) {
+        guard trackMode == .on, CACurrentMediaTime() - lastLimitNote > 30 else { return }
+        let r = s.ranges.tilt
+        guard s.tilt <= r[0] + 1 || s.tilt >= r[1] - 1 else { return }
+        lastLimitNote = CACurrentMediaTime()
+        debugLog(String(format: "follow me: tilt at its limit (%.1f°, range %.0f…%.0f°), eyes at %@ (aim %.2f)",
+                        s.tilt, r[0], r[1], eyes.map { String(format: "%.2f", $0.y) } ?? "–", eyeLine))
+    }
+
     private func arrived() {
         guard busy != nil, let s = state else { return }
         let t = CACurrentMediaTime() - busySince
@@ -571,9 +672,9 @@ struct Edge { var a: CGPoint, b: CGPoint, vertical: Bool }
 enum Level {
     /// Vision's outlines of everything in the picture, simplified into straight pieces; keeps
     /// the ones at least 6% of the picture's height long. 10–40 ms, so only on demand.
-    static func edges(_ pic: CIImage) -> [Edge] {
+    static func edges(_ pic: CIImage, dim: Int = 384) -> [Edge] {
         let req = VNDetectContoursRequest()
-        req.maximumImageDimension = 384
+        req.maximumImageDimension = dim
         req.contrastAdjustment = 1.5
         try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
         guard let obs = req.results?.first else { return [] }
@@ -681,8 +782,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var pace: Double = 3
     var zoom: Double = 1
 
-    // Aim the point between the eyes at the classic portrait eye line (38% from the top).
-    private let EYE_Y = 0.38
+    // Aim the point between the eyes this far from the top (Settings: Eye line). The classic
+    // portrait eye line is 0.38, but that's hard to stay at on a call; 0.42 by default.
+    var eyeLine = 0.42
+    private var EYE_Y: Double { eyeLine }
     private var face: CGRect?
     private var eyes: CGPoint?
     // Degrees across the visible (16:9) picture, horizontally and vertically, at 1x zoom.
@@ -739,7 +842,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     /// Restart the camera if the preview or tracking still wants it.
     private func restartIfWanted(reattach: Bool, why: String) {
-        guard wantPreview || wantTracking || inCall || debugOn || horizonDone != nil else { return }
+        guard wantPreview || wantTracking || inCall || debugOn || horizonDone != nil || keepOpen else { return }
         debugLog("restarting camera: \(why)")
         start(reattach: reattach) { [weak self] err in self?.onProblem?(err) }
     }
@@ -780,7 +883,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         queue.async {
             if !self.wantTracking { self.glideStop(); self.face = nil; self.eyes = nil }
             if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && !self.inCall && !self.debugOn
-                && self.horizonDone == nil && self.session.isRunning {
+                && self.horizonDone == nil && !self.keepOpen && self.grabDone == nil && self.session.isRunning {
                 self.session.stopRunning()
                 debugLog("session stopped")
             }
@@ -801,6 +904,29 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             // No pictures at all (camera gone): give up rather than wait forever.
             self.queue.asyncAfter(deadline: .now() + secs + 5) {
                 if self.horizonToken == token { self.finishHorizon() }
+            }
+        }
+    }
+
+    // "Scan the room": the camera stays on between looks, and each look takes one whole frame.
+    private var keepOpen = false, grabDone: ((CGImage?, [Edge]) -> Void)?, grabToken = 0
+    func keepOpen(_ on: Bool) {
+        queue.async {
+            self.keepOpen = on
+            if on { self.start { _ in } } else { self.stopIfUnused() }
+        }
+    }
+    /// The next whole frame (not just the 16:9 middle), at most 960 px, and its straight edges.
+    func grab(_ done: @escaping (CGImage?, [Edge]) -> Void) {
+        queue.async {
+            self.grabToken += 1
+            let token = self.grabToken
+            self.grabDone = done
+            self.start { _ in }
+            self.queue.asyncAfter(deadline: .now() + 4) {
+                guard self.grabToken == token, let g = self.grabDone else { return }
+                self.grabDone = nil
+                g(nil, [])
             }
         }
     }
@@ -926,6 +1052,13 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         guard let px = CMSampleBufferGetImageBuffer(sb) else { return }
         let now = CACurrentMediaTime()
+        if let g = grabDone {
+            grabDone = nil
+            let full = CIImage(cvPixelBuffer: px)
+            let k = min(1, 960 / max(full.extent.width, full.extent.height))
+            let small = full.transformed(by: CGAffineTransform(scaleX: k, y: k))
+            g(ci.createCGImage(small, from: small.extent), Level.edges(full, dim: 640))
+        }
         // The picture people see (this preview, and most meeting apps) is a centred 16:9
         // crop. When the Pocket 3 sends portrait video (screen turned vertical) that crop is
         // only the middle strip, so work in the crop's coordinates, not the full frame's.
@@ -1109,8 +1242,15 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // A hand in front of the face hides it, so use where it was in the last few seconds.
         let ref = face ?? (now - lastFaceAt < 5 ? lastFaceBox : nil)
         let near = ref.map { $0.insetBy(dx: -$0.width * 0.5, dy: -$0.height * 0.25) }
-        let checks = (req.results ?? []).map { h -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) in
-            let c = Tracker.palmCheck(h)
+        // Vision sometimes finds the same hand twice: of two that overlap, keep the surer one.
+        var hands: [(VNHumanHandPoseObservation, CGRect)] = []
+        for h in (req.results ?? []).sorted(by: { $0.confidence > $1.confidence }) {
+            let b = Tracker.handBox(h)
+            if hands.contains(where: { Tracker.overlap($0.1, b) > 0.3 }) { continue }
+            hands.append((h, b))
+        }
+        let checks = hands.map { h, _ -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) in
+            let c = Tracker.palmCheck(h, faceX: ref.map { Double($0.midX) })
             let pts = c.joints.compactMap { $0 }
             guard c.wrist != nil, let near, let x0 = pts.map(\.x).min(), let x1 = pts.map(\.x).max(),
                   let y0 = pts.map(\.y).min(), let y1 = pts.map(\.y).max(),
@@ -1151,7 +1291,22 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// is left out: Vision often places its joints badly when it's spread sideways.) Returns
     /// the wrist if so, a note saying why not, and the joints for the debug window (all in
     /// the picture's top-left coordinates).
-    static func palmCheck(_ h: VNHumanHandPoseObservation) -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) {
+    /// The box around a hand's joints (picture coordinates, top-left origin).
+    static func handBox(_ h: VNHumanHandPoseObservation) -> CGRect {
+        let pts = ((try? h.recognizedPoints(.all)) ?? [:]).values.filter { $0.confidence > 0.2 }
+        guard let x0 = pts.map(\.location.x).min(), let x1 = pts.map(\.location.x).max(),
+              let y0 = pts.map(\.location.y).min(), let y1 = pts.map(\.location.y).max() else { return .zero }
+        return CGRect(x: x0, y: 1 - y1, width: x1 - x0, height: y1 - y0)
+    }
+    /// How much two boxes overlap: shared area over combined area.
+    static func overlap(_ a: CGRect, _ b: CGRect) -> Double {
+        let i = a.intersection(b)
+        guard !i.isNull, i.width > 0, i.height > 0 else { return 0 }
+        let ia = Double(i.width * i.height)
+        return ia / (Double(a.width * a.height + b.width * b.height) - ia)
+    }
+
+    static func palmCheck(_ h: VNHumanHandPoseObservation, faceX: Double? = nil) -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) {
         let pts = (try? h.recognizedPoints(.all)) ?? [:]
         let joints: [CGPoint?] = handJoints.map { j in
             pts[j].flatMap { $0.confidence > 0.2 ? CGPoint(x: $0.location.x, y: 1 - $0.location.y) : nil }
@@ -1174,6 +1329,14 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             reach = max(reach, dist(t, wrist))
         }
         guard reach > 0.08 else { return no(String(format: "too far away (size %.2f, needs 0.08)", reach)) }
+        // Palm or back? With the hand raised beside the face, a palm turned to the camera has
+        // its thumb side (the index knuckle) towards the face: true for either hand, and with
+        // the picture mirrored or not. Without a face to go by, don't judge.
+        if let fx = faceX, abs(fx - Double(wrist.x)) > 0.03,
+           let i = pt(.indexMCP), let l = pt(.littleMCP), abs(Double(i.x - l.x)) > reach * 0.12,
+           (i.x > l.x) != (fx > Double(wrist.x)) {
+            return no("back of the hand: turn your palm to the camera")
+        }
         return (wrist, "open hand", joints)
     }
 
@@ -1811,6 +1974,9 @@ struct SettingsPage: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ends("Follow me pace", $m.pace, 1...5, "Gentle", "Quick",
                          "How fast the camera catches up when you move. Gentle is calmer; Quick keeps up with fast moves but can look jumpy.")
+                    ends("Eye line", $m.eyeLine, 0.33...0.50, "Higher", "Middle",
+                         "Where Follow me keeps your eyes in the picture. Higher is the classic portrait look; towards the middle is easier to stay in.",
+                         step: 0.01)
                     Button("See what Follow me sees…") { m.onOpenDebug?() }.controlSize(.small)
                 }
             }
@@ -1880,12 +2046,12 @@ struct SettingsPage: View {
     }
 
     func ends(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>,
-              _ low: String, _ high: String, _ note: String) -> some View {
+              _ low: String, _ high: String, _ note: String, step: Double = 1) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.system(size: 12, weight: .semibold))
             HStack(spacing: 8) {
                 Text(low).font(.system(size: 10)).foregroundStyle(.secondary)
-                Slider(value: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = $0.rounded() }), in: range)
+                Slider(value: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = ($0 / step).rounded() * step }), in: range)
                     .controlSize(.small)
                 Text(high).font(.system(size: 10)).foregroundStyle(.secondary)
             }
@@ -2233,6 +2399,7 @@ struct DebugView: View {
                             m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0])
                         }
                     }.controlSize(.small).disabled(m.levelling != nil)
+                    Button("Room view…") { m.onOpenRoom?() }.controlSize(.small)
                     if let r = m.levelResult {
                         Text(r).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                     }
@@ -2261,6 +2428,382 @@ struct DebugView: View {
     }
 }
 
+// MARK: - Room view: a scan of the room, as a lines map and in 3D
+
+/// One look from "Scan the room": the whole frame (small), its straight edges, and where the
+/// camera pointed (degrees).
+struct ScanStop { let pan: Double; let tilt: Double; let image: CGImage; let edges: [Edge] }
+
+/// The points of the 3D view, packed x y z (metres, y up, -z ahead at pan 0 of the scan's middle)
+/// and r g b.
+struct RoomCloud {
+    let id = UUID()
+    var xyz: [Float] = [], rgb: [Float] = []
+    var edgeXYZ: [Float] = [], edgeRGB: [Float] = []
+    var note = ""
+    var count: Int { xyz.count / 3 }
+    var edgeCount: Int { edgeXYZ.count / 3 }
+}
+
+final class Room: ObservableObject {
+    @Published var stops: [ScanStop] = []
+    @Published var cloud: RoomCloud?
+    @Published var status: String?
+    @Published var busy = false
+    @Published var show3D = false
+}
+
+/// The camera's view across the whole frame's width: a 10° pan moves the picture by 145 of its
+/// 1219 pixels (measured), so about 72°.
+enum Lens { static let halfWidth = tan(36 * Double.pi / 180) }
+
+/// Depth Anything V2 (small, Apple's Core ML build): how near each pixel is compared with the
+/// rest of the picture. Not shipped with the app; downloaded once (18 MB) when the 3D view is
+/// first built, and only used then.
+enum Depth {
+    static let name = "DepthAnythingV2SmallF16P6"
+    static var dir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Pocket3Bar/models")
+    }
+    static var compiled: URL { dir.appendingPathComponent(name + ".mlmodelc") }
+    static var ready: Bool { FileManager.default.fileExists(atPath: compiled.appendingPathComponent("coremldata.bin").path) }
+    struct Failure: LocalizedError { let errorDescription: String? }
+
+    @MainActor static func install(_ say: @escaping (String) -> Void) async throws {
+        if ready { return }
+        let fm = FileManager.default
+        let pkg = dir.appendingPathComponent(name + ".mlpackage")
+        let base = URL(string: "https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/\(name).mlpackage/")!
+        let files = ["Manifest.json", "Data/com.apple.CoreML/model.mlmodel", "Data/com.apple.CoreML/weights/weight.bin"]
+        for (i, f) in files.enumerated() {
+            say("Downloading the depth model, once (\(i + 1) of \(files.count))…")
+            let (tmp, resp) = try await URLSession.shared.download(from: base.appendingPathComponent(f))
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                throw Failure(errorDescription: "the depth model didn't download (\((resp as? HTTPURLResponse)?.statusCode ?? 0)).")
+            }
+            let dst = pkg.appendingPathComponent(f)
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: dst)
+            try fm.moveItem(at: tmp, to: dst)
+        }
+        say("Preparing the depth model…")
+        let c = try await MLModel.compileModel(at: pkg)
+        try? fm.removeItem(at: compiled)
+        try fm.moveItem(at: c, to: compiled)
+        try? fm.removeItem(at: pkg)
+        debugLog("depth model installed in \(dir.path)")
+    }
+
+    /// One view's depth: how near (0 = farthest in this picture … 1 = nearest) at each point of
+    /// a w × h grid, and where the picture sits in it (it's drawn into the middle of the model's
+    /// 4:3 input, so a tall frame isn't squashed).
+    struct Map {
+        var d: [Float], w: Int, h: Int, rect: CGRect
+        /// At (u, v), 0–1 across the picture, top-left origin.
+        func at(_ u: Double, _ v: Double) -> Float? {
+            let x = Int(rect.minX + u * rect.width), y = Int(rect.minY + v * rect.height)
+            guard x >= 0, y >= 0, x < w, y < h else { return nil }
+            return d[y * w + x]
+        }
+    }
+
+    static func map(_ model: VNCoreMLModel, _ img: CGImage) -> Map? {
+        let W = 518, H = 392
+        let k = min(Double(W) / Double(img.width), Double(H) / Double(img.height))
+        let iw = Double(img.width) * k, ih = Double(img.height) * k
+        let rect = CGRect(x: (Double(W) - iw) / 2, y: (Double(H) - ih) / 2, width: iw, height: ih)
+        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        ctx.setFillColor(gray: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        ctx.draw(img, in: rect)
+        guard let canvas = ctx.makeImage() else { return nil }
+        let req = VNCoreMLRequest(model: model)
+        req.imageCropAndScaleOption = .scaleFill
+        try? VNImageRequestHandler(cgImage: canvas, options: [:]).perform([req])
+        guard let pb = (req.results?.first as? VNPixelBufferObservation)?.pixelBuffer else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_OneComponent16Half,
+              let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        var out = [Float](repeating: 0, count: w * h)
+        var src = vImage_Buffer(data: base, height: vImagePixelCount(h), width: vImagePixelCount(w),
+                                rowBytes: CVPixelBufferGetBytesPerRow(pb))
+        out.withUnsafeMutableBytes { o in
+            var dst = vImage_Buffer(data: o.baseAddress, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+            _ = vImageConvert_Planar16FtoPlanarF(&src, &dst, 0)
+        }
+        let sx = Double(w) / Double(W), sy = Double(h) / Double(H)
+        return Map(d: out, w: w, h: h, rect: CGRect(x: rect.minX * sx, y: rect.minY * sy, width: rect.width * sx, height: rect.height * sy))
+    }
+
+    /// The views' pixels as points in one room. The camera only turns (it doesn't move), so
+    /// each pixel is a direction; the model's nearness gives the distance along it. Its
+    /// nearness is relative to each picture, so each view is scaled to match its neighbour
+    /// where they see the same directions. Each point comes from the view that looked most
+    /// directly at it.
+    static func build(_ stops: [ScanStop]) throws -> RoomCloud {
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .all
+        let model = try VNCoreMLModel(for: MLModel(contentsOf: compiled, configuration: cfg))
+        let T = Lens.halfWidth
+        let mid = stops.map(\.pan).reduce(0, +) / Double(stops.count)
+        struct View {
+            let s: ScanStop, map: Map, rgb: [UInt8], aspect: Double, yaw: Double
+            var a: Float = 1.833, b: Float = 0.167   // nearness → 1/metres: 1 → 0.5 m, 0 → 6 m
+        }
+        var views: [View] = []
+        for s in stops {
+            guard let m = map(model, s.image) else { continue }
+            let w = s.image.width, h = s.image.height
+            var rgb = [UInt8](repeating: 0, count: w * h * 4)
+            if let c = CGContext(data: &rgb, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                c.draw(s.image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            views.append(View(s: s, map: m, rgb: rgb, aspect: Double(h) / Double(w), yaw: (s.pan - mid) * .pi / 180))
+        }
+        guard !views.isEmpty else { throw Failure(errorDescription: "the depth model gave nothing back.") }
+
+        // Direction of (u, v) in a view, in the room, and back again.
+        func ray(_ v: View, _ u: Double, _ y: Double) -> SIMD3<Double> {
+            let x = (u - 0.5) * 2 * T, up = -(y - 0.5) * 2 * T * v.aspect
+            // pan + turns right: rotate about y by -yaw.
+            let c = cos(v.yaw), s = sin(v.yaw)
+            return SIMD3(x * c + s, up, x * s - c)    // z = -1 ahead
+        }
+        func project(_ v: View, _ r: SIMD3<Double>) -> (Double, Double)? {
+            let c = cos(v.yaw), s = sin(v.yaw)
+            let x = r.x * c + r.z * s, z = -r.x * s + r.z * c
+            guard z < -0.05 else { return nil }
+            let u = (x / -z) / (2 * T) + 0.5, y = 0.5 - (r.y / -z) / (2 * T * v.aspect)
+            guard u > 0.03, u < 0.97, y > 0.03, y < 0.97 else { return nil }
+            return (u, y)
+        }
+        // Match each view's scale to the one before it, outwards from the middle.
+        func fit(_ k: Int, to j: Int) {
+            var ds: [Double] = [], ts: [Double] = []
+            let m = views[k].map
+            for gy in stride(from: 0.04, to: 0.96, by: 0.02) {
+                for gx in stride(from: 0.02, to: 0.98, by: 0.02) {
+                    guard let d = m.at(gx, gy), let p = project(views[j], ray(views[k], gx, gy)),
+                          let dj = views[j].map.at(p.0, p.1) else { continue }
+                    ds.append(Double(d)); ts.append(Double(views[j].a * dj + views[j].b))
+                }
+            }
+            func ls(_ keep: [Bool]) -> (Double, Double, Double)? {
+                var n = 0.0, sd = 0.0, st = 0.0, sdd = 0.0, sdt = 0.0
+                for i in ds.indices where keep[i] { n += 1; sd += ds[i]; st += ts[i]; sdd += ds[i] * ds[i]; sdt += ds[i] * ts[i] }
+                guard n >= 100 else { return nil }
+                let vd = sdd / n - (sd / n) * (sd / n)
+                guard vd > 1e-5 else { return nil }
+                let a = (sdt / n - sd / n * st / n) / vd, b = st / n - a * sd / n
+                var e = 0.0
+                for i in ds.indices where keep[i] { let r = ts[i] - (a * ds[i] + b); e += r * r }
+                return (a, b, (e / n).squareRoot())
+            }
+            var keep = [Bool](repeating: true, count: ds.count)
+            guard var f = ls(keep) else { views[k].a = views[j].a; views[k].b = views[j].b; return }
+            for i in ds.indices { keep[i] = abs(ts[i] - (f.0 * ds[i] + f.1)) < 2.5 * f.2 }
+            f = ls(keep) ?? f
+            if f.0 > 0.1 { views[k].a = Float(f.0); views[k].b = Float(f.1) }
+            else { views[k].a = views[j].a; views[k].b = views[j].b }
+        }
+        let c0 = views.indices.min { abs(views[$0].s.pan - mid) < abs(views[$1].s.pan - mid) }!
+        if c0 + 1 < views.count { for k in (c0 + 1)..<views.count { fit(k, to: k - 1) } }
+        if c0 > 0 { for k in stride(from: c0 - 1, through: 0, by: -1) { fit(k, to: k + 1) } }
+
+        // Which view looked most directly at a direction (by pan).
+        let pans = views.map(\.s.pan)
+        func owner(_ az: Double) -> Int { pans.indices.min { abs(pans[$0] - az) < abs(pans[$1] - az) }! }
+        var out = RoomCloud()
+        out.note = views.map { String(format: "%.0f°: %.2f/%.2f", $0.s.pan, $0.a, $0.b) }.joined(separator: ", ")
+        for (k, v) in views.enumerated() {
+            let m = v.map, w = v.s.image.width, h = v.s.image.height
+            let x0 = Int(m.rect.minX.rounded(.up)), x1 = Int(m.rect.maxX) - 1
+            let y0 = Int(m.rect.minY.rounded(.up)), y1 = Int(m.rect.maxY) - 1
+            guard x1 > x0 + 2, y1 > y0 + 2 else { continue }
+            for py in (y0 + 1)..<y1 {
+                for px in (x0 + 1)..<x1 {
+                    let u = (Double(px) + 0.5 - m.rect.minX) / m.rect.width, y = (Double(py) + 0.5 - m.rect.minY) / m.rect.height
+                    let az = v.s.pan + atan((u - 0.5) * 2 * T) * 180 / .pi
+                    guard owner(az) == k else { continue }
+                    let i = py * m.w + px, d = m.d[i]
+                    // Skip the smear between a near thing and what's behind it.
+                    let g = max(abs(m.d[i + 1] - m.d[i - 1]), abs(m.d[i + m.w] - m.d[i - m.w]))
+                    guard g < 0.05 else { continue }
+                    let inv = v.a * d + v.b
+                    guard inv > 0.12 else { continue }    // further than ~8 m: noise
+                    let p = ray(v, u, y) * Double(1 / inv)
+                    out.xyz += [Float(p.x), Float(p.y), Float(p.z)]
+                    let ci = (min(h - 1, Int(y * Double(h))) * w + min(w - 1, Int(u * Double(w)))) * 4
+                    out.rgb += [Float(v.rgb[ci]) / 255, Float(v.rgb[ci + 1]) / 255, Float(v.rgb[ci + 2]) / 255]
+                }
+            }
+            // The straight edges, on the nearer side of what they divide.
+            for e in v.s.edges {
+                let n = max(2, Int(hypot(Double(e.b.x - e.a.x) * m.rect.width, Double(e.b.y - e.a.y) * m.rect.height)))
+                let mu = Double(e.a.x + e.b.x) / 2
+                guard owner(v.s.pan + atan((mu - 0.5) * 2 * T) * 180 / .pi) == k else { continue }
+                for t in 0...n {
+                    let f = Double(t) / Double(n)
+                    let u = Double(e.a.x) + Double(e.b.x - e.a.x) * f, y = Double(e.a.y) + Double(e.b.y - e.a.y) * f
+                    var best: Float = -1
+                    for dy in -1...1 { for dx in -1...1 {
+                        if let d = m.at(u + Double(dx) / m.rect.width, y + Double(dy) / m.rect.height) { best = max(best, d) }
+                    } }
+                    guard best >= 0 else { continue }
+                    let inv = v.a * best + v.b
+                    guard inv > 0.12 else { continue }
+                    let p = ray(v, u, y) * Double(1 / inv)
+                    out.edgeXYZ += [Float(p.x), Float(p.y), Float(p.z)]
+                    out.edgeRGB += e.vertical ? [1, 0.25, 0.85] : [0.3, 0.9, 1]
+                }
+            }
+        }
+        return out
+    }
+}
+
+/// The scan laid out side by side: left to right is the camera turning right, each view's
+/// middle strip, with the straight edges it found (magenta: vertical).
+struct RoomMap: View {
+    let stops: [ScanStop]
+    var body: some View {
+        GeometryReader { g in
+            Canvas { c, size in
+                guard let first = stops.first, let last = stops.last else { return }
+                let fov = 2 * atan(Lens.halfWidth) * 180 / .pi
+                let lo = first.pan - fov / 2, hi = last.pan + fov / 2
+                let aspect = Double(first.image.height) / Double(first.image.width)
+                let k = min(size.width / (hi - lo), size.height / (fov * aspect))   // points per degree
+                let x0 = (size.width - (hi - lo) * k) / 2, top = (size.height - fov * aspect * k) / 2
+                for (i, s) in stops.enumerated() {
+                    // This view's share: halfway to its neighbours (all of the outer side at the ends).
+                    let left = i == 0 ? lo : (stops[i - 1].pan + s.pan) / 2
+                    let right = i == stops.count - 1 ? hi : (s.pan + stops[i + 1].pan) / 2
+                    let frame = CGRect(x: x0 + (s.pan - fov / 2 - lo) * k, y: top, width: fov * k, height: fov * aspect * k)
+                    let strip = CGRect(x: x0 + (left - lo) * k, y: top, width: (right - left) * k, height: frame.height)
+                    c.drawLayer { l in
+                        l.clip(to: Path(strip))
+                        l.draw(Image(decorative: s.image, scale: 1), in: frame)
+                        var vert = Path(), other = Path()
+                        for e in s.edges {
+                            let a = CGPoint(x: frame.minX + e.a.x * frame.width, y: frame.minY + e.a.y * frame.height)
+                            let b = CGPoint(x: frame.minX + e.b.x * frame.width, y: frame.minY + e.b.y * frame.height)
+                            if e.vertical { vert.move(to: a); vert.addLine(to: b) } else { other.move(to: a); other.addLine(to: b) }
+                        }
+                        l.stroke(other, with: .color(Color(red: 0.3, green: 0.9, blue: 1).opacity(0.8)), lineWidth: 1)
+                        l.stroke(vert, with: .color(Color(red: 1, green: 0.25, blue: 0.85)), lineWidth: 1.5)
+                    }
+                }
+            }
+            .frame(width: g.size.width, height: g.size.height)
+        }
+    }
+}
+
+/// The 3D view: drag to turn it, scroll or pinch to zoom. The red dot is the camera.
+struct Room3D: NSViewRepresentable {
+    let cloud: RoomCloud
+    final class Coordinator { var id: UUID? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> SCNView {
+        let v = SCNView()
+        v.backgroundColor = .black
+        v.allowsCameraControl = true
+        v.antialiasingMode = .none
+        v.rendersContinuously = false
+        return v
+    }
+    func updateNSView(_ v: SCNView, context: Context) {
+        guard context.coordinator.id != cloud.id else { return }
+        context.coordinator.id = cloud.id
+        let scene = SCNScene()
+        scene.rootNode.addChildNode(Room3D.points(cloud.xyz, cloud.rgb, size: 0.012, px: (1, 3)))
+        scene.rootNode.addChildNode(Room3D.points(cloud.edgeXYZ, cloud.edgeRGB, size: 0.02, px: (1.5, 4)))
+        let dot = SCNNode(geometry: SCNSphere(radius: 0.06))
+        dot.geometry?.firstMaterial?.diffuse.contents = NSColor.systemRed
+        dot.geometry?.firstMaterial?.lightingModel = .constant
+        scene.rootNode.addChildNode(dot)
+        // Start above and behind the camera, looking at the middle of the room.
+        var c = SIMD3<Float>(0, 0, 0)
+        let n = max(1, cloud.count)
+        for i in stride(from: 0, to: cloud.xyz.count, by: 3) { c += SIMD3(cloud.xyz[i], cloud.xyz[i + 1], cloud.xyz[i + 2]) }
+        c /= Float(n)
+        let cam = SCNNode()
+        cam.camera = SCNCamera()
+        cam.camera?.zNear = 0.01
+        cam.camera?.zFar = 200
+        cam.camera?.fieldOfView = 60
+        cam.position = SCNVector3(0, 4, 4.5)
+        cam.look(at: SCNVector3(c.x, c.y, c.z))
+        scene.rootNode.addChildNode(cam)
+        v.scene = scene
+        v.pointOfView = cam
+        v.defaultCameraController.target = SCNVector3(c.x, c.y, c.z)
+        v.defaultCameraController.interactionMode = .orbitTurntable
+    }
+    static func points(_ xyz: [Float], _ rgb: [Float], size: CGFloat, px: (CGFloat, CGFloat)) -> SCNNode {
+        let n = xyz.count / 3
+        guard n > 0 else { return SCNNode() }
+        let src = SCNGeometrySource(data: xyz.withUnsafeBufferPointer { Data(buffer: $0) }, semantic: .vertex, vectorCount: n,
+                                    usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4, dataOffset: 0, dataStride: 12)
+        let col = SCNGeometrySource(data: rgb.withUnsafeBufferPointer { Data(buffer: $0) }, semantic: .color, vectorCount: n,
+                                    usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4, dataOffset: 0, dataStride: 12)
+        let idx = (0..<UInt32(n)).map { $0 }
+        let el = SCNGeometryElement(data: idx.withUnsafeBufferPointer { Data(buffer: $0) }, primitiveType: .point,
+                                    primitiveCount: n, bytesPerIndex: 4)
+        el.pointSize = size
+        el.minimumPointScreenSpaceRadius = px.0
+        el.maximumPointScreenSpaceRadius = px.1
+        let geo = SCNGeometry(sources: [src, col], elements: [el])
+        let mat = SCNMaterial()
+        mat.lightingModel = .constant
+        mat.diffuse.contents = NSColor.white
+        geo.materials = [mat]
+        return SCNNode(geometry: geo)
+    }
+}
+
+struct RoomView: View {
+    @ObservedObject var room: Room
+    @ObservedObject var m: Model
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button("Scan the room") { m.scanRoom() }.disabled(room.busy || m.state == nil || m.levelling != nil)
+                Button(Depth.ready ? "Build 3D" : "Build 3D (downloads 18 MB once)") { m.buildRoom3D() }
+                    .disabled(room.busy || room.stops.isEmpty)
+                Picker("", selection: $room.show3D) {
+                    Text("Lines map").tag(false)
+                    Text("3D").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 160)
+                Text(room.status ?? "The camera looks all the way round, zoomed out, and comes back. About half a minute.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            ZStack {
+                Color.black
+                if room.show3D {
+                    if let c = room.cloud { Room3D(cloud: c) }
+                    else { Text("Scan the room, then Build 3D.").foregroundStyle(.white.opacity(0.7)) }
+                } else if room.stops.isEmpty {
+                    Text("Nothing scanned yet.").foregroundStyle(.white.opacity(0.7))
+                } else {
+                    RoomMap(stops: room.stops)
+                }
+            }
+        }
+        .frame(minWidth: 760, minHeight: 420)
+    }
+}
+
 struct HUDView: View {
     let text: String, symbol: String
     var body: some View {
@@ -2285,6 +2828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var hotkeys: HotKeys?
     let hud = HUD()
     var debugWindow: NSWindow?
+    var roomWindow: NSWindow?
     let debugFeed = DebugFeed()
 
     func applicationWillFinishLaunching(_ n: Notification) {
@@ -2301,6 +2845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.onHotkeysChange = { [weak self] in self?.installHotkeys() }
             model.onGesture = { [weak self] in self?.perform("toggle-follow") }
             model.onOpenDebug = { [weak self] in self?.openDebug() }
+            model.onOpenRoom = { [weak self] in self?.openRoom() }
         }
         installHotkeys()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -2416,6 +2961,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// The room view: a scan of the room as a lines map, and in 3D.
+    func openRoom() {
+        hide()
+        NSApp.activate(ignoringOtherApps: true)
+        if let w = roomWindow { w.makeKeyAndOrderFront(nil); return }
+        MainActor.assumeIsolated {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 620),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            w.title = "Room"
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: RoomView(room: model.room, m: model))
+            w.center()
+            roomWindow = w
+            w.makeKeyAndOrderFront(nil)
+        }
+    }
+
     func openSettings() {
         show()
         MainActor.assumeIsolated { model.showSettings = true }
@@ -2442,6 +3004,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case ("settings", _): openSettings()
             case ("debug", _): openDebug()
             case ("horizon", _): MainActor.assumeIsolated { model.findHorizon() }
+            case ("room", _): openRoom()
+            case ("scan", _): openRoom(); m.scanRoom()
+            case ("build3d", _): openRoom(); m.buildRoom3D()
             case ("follow", _), ("track", nil), ("track", "on"):
                 m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video")
             case ("hold", _), ("track", "off"), ("track-off", _):

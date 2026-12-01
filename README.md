@@ -13,13 +13,15 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 | | |
 | --- | --- |
 | **Framing** | Three modes: **Follow me** (face tracking that keeps panning with your body when you look away, hurries when you near the edge of the picture, and keeps turning for a moment if you walk out of it). Settings › "See what Follow me sees" shows the camera picture with every face, body and hand it finds, and why, **Hold shot** (stays where you point it) and **Free** (the camera moves on its own) |
-| **Gimbal** | DJI-style joystick (drag the knob; further out turns faster; double-click to straighten), **Level** (straight ahead, horizon flat), and turning between front and selfie |
+| **Gimbal** | DJI-style joystick (drag the knob; further out turns faster; double-click to straighten), **Level** (straight ahead, back to the horizon setting Find the horizon found), and turning between front and selfie |
+| **Find the horizon** | In "See what Follow me sees": zooms out, focuses far, and measures the tilt from the room's vertical edges (door frames, furniture, corners) a little either side, then adjusts the horizon until it's within half a degree. Level and Re-centre keep that setting; Reset to 0° forgets it |
+| **Room view** | Also in that window: **Scan the room** looks all the way round (about half a minute, then the camera goes back) and lays the views side by side with the straight edges it found. **Build 3D** turns the scan into a point cloud you can turn and zoom, using Apple's Core ML build of Depth Anything V2 (small), downloaded once (18 MB) to `~/Library/Application Support/Pocket3Bar/models/`. The camera only turns, it can't measure distance, so the depth is the model's guess: the shape is right, not the size |
 | **Lens** | Zoom 1–4× and **Tilt horizon** (roll; snaps to level when you slide back towards 0). Click a slider's name to reset it |
 | **Saved shots** | Four slots that remember where the camera points (not screenshots), each with a small picture to recognise it. Click an empty one to save the current shot, click a saved one and the camera glides back to it (pan, tilt, zoom and horizon together, easing in and out). ⌥-click to replace, hover and click × (or right-click) to delete |
 | **Face tracking** | Follows the point between your eyes and glides there smoothly; keeps running with the menu closed |
-| **Hand gestures** | Raise an open hand, fingers up and clear of your face, and hold it still for 1.5 s to turn Follow me on or off (a wave, or your chin on your hand, doesn't count). Watched only while the camera is on anyway: in a call, with Follow me, or with the preview. Off in Settings |
+| **Hand gestures** | Raise an open hand, palm to the camera, fingers up and clear of your face, and hold it still for 1.5 s to turn Follow me on or off (a wave, or your chin on your hand, doesn't count). Watched only while the camera is on anyway: in a call, with Follow me, or with the preview. Off in Settings |
 | **Shortcuts** | Global ⌃⌥ shortcuts that work in any app, plus `pocket3bar://` links for the Shortcuts app and Stream Deck (below) |
-| **Settings** | Joystick speed, tracking pace, live preview, open at login, open when a meeting starts, web panel (Settings at the bottom of the menu) |
+| **Settings** | Joystick speed, tracking pace, eye line, live preview, open at login, open when a meeting starts, web panel (Settings at the bottom of the menu) |
 | **Live preview** | 16:9 preview with the face box and eye line |
 | **Meeting auto-open** | When Zoom, Meet, FaceTime or any other app turns the camera on, the menu pops open |
 | **Web panel** | The same controls in a browser at `http://localhost:8765` (Settings › Web panel), with the same joystick and arrow keys |
@@ -52,6 +54,7 @@ open ~/Applications/Pocket3Bar.app
 - **Keep the body fairly upright:** if the camera body leans far forward (roughly past 45°), the camera can flip itself from selfie to front.
 - **Hold shot vs Free:** the gimbal only stays where you point it in **Hold shot**. **Free** hands framing back to the camera, which is the smoothest choice if you use the Pocket's own ActiveTrack. Pointing the camera by hand ends Follow me and holds the new shot.
 - **Pace** (Settings) sets how fast Follow me catches up with you: gentle is calmer, quick keeps up with fast moves.
+- **Eye line** (Settings) sets where Follow me keeps your eyes: higher is the classic portrait look (38% from the top), towards the middle is easier to stay in. 42% by default.
 - **Portrait:** if the Pocket 3's screen is turned vertical it sends portrait video, and most apps show only its middle strip. Tracking accounts for that, but turning the screen horizontal gives meetings the full picture.
 - **Keyboard shortcuts** work in any app, so you can reframe without leaving the meeting. A small note under the menu bar icon confirms each one. Turn them off in Settings.
 
@@ -78,6 +81,7 @@ open ~/Applications/Pocket3Bar.app
   | `pocket3bar://show` · `settings` | Open the menu, or its settings |
   | `pocket3bar://debug` | Open "Follow me: what it sees" (also in Settings) |
   | `pocket3bar://horizon` | Find the horizon: look around a little and straighten the picture |
+  | `pocket3bar://room` · `scan` · `build3d` | Open the room view, scan the room, build the 3D view |
 
   `pocket3bar://track` and `track-off` still work too.
 
