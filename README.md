@@ -1,10 +1,14 @@
 # Pocket3Bar
 
-A macOS menu bar controller for the **DJI Osmo Pocket 3** while it's plugged in as a USB webcam: gimbal moves, zoom, roll, presets, smooth face tracking, and a panel that pops open when a meeting turns the camera on.
+Turn a **DJI Osmo Pocket 3** into a smart webcam on your Mac. It runs in the menu bar and drives the gimbal while the Pocket is plugged in as a USB webcam. Follow me keeps you in shot as you move round the room and frames everyone when others join. You can also control it with hand gestures and keyboard shortcuts, make slow cinematic moves between saved shots, and have it set itself up when a meeting starts.
 
 It uses only the camera's standard USB webcam (UVC) controls. No DJI software, no firmware changes, no Bluetooth.
 
-> Not affiliated with or endorsed by DJI. Built by vibe coding with Claude, and tested on one Pocket 3 and one Mac. Treat it as a hobby project.
+> **Experimental, and feedback is very welcome.** I've only tried this on my own Pocket 3, my own Mac and my own room. Nobody else has used it yet. Features marked *experimental* below are the newest or the most likely to behave differently in your setup. If you try it, please [open an issue](https://github.com/filippocappa/pocket3bar/issues) with what worked, what didn't, your macOS version and the camera firmware (the menu warns you if it's one I haven't tested). The logs in `~/Library/Logs/Pocket3Bar*.log` help a lot.
+>
+> Not affiliated with or endorsed by DJI. Built with Claude. Treat it as a hobby project.
+
+This started as a fork of [Travis Oberlander's pocket3bar](https://github.com/travisoberlander/pocket3bar), which worked out how to drive the Pocket 3's gimbal over plain UVC and built the first menu bar app around it (see [Credits](#credits)). Since then it has grown to about five times its size, and most of the features below were added here.
 
 <p align="center"><img src="docs/images/menu.png" width="392" alt="The Pocket3Bar menu: live preview, face tracking, gimbal d-pad with Hold and Release, zoom and roll sliders, presets, and Open at login"></p>
 
@@ -12,16 +16,19 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 
 | | |
 | --- | --- |
+| **Frame everyone** *(new, experimental)* | With two or more people in view, Follow me aims at the middle of the group and zooms out until everyone's in shot. When the others have left (4 s), it zooms back in on you. Faces less than half the size of the nearest one don't count, so a photo on the wall or someone across the room won't trigger it. Off in Settings |
+| **Cinematic moves** *(new, experimental)* | A slow, smooth move (easing in and out) to a saved shot, from one saved shot to another, or a slow zoom in or out that keeps the aim, over anything from 10 s to 30 min. Good for B-roll and timelapses: start recording in any app, then start the move. **Slow move** under Saved shots, right-click a shot › Glide here slowly, or a `pocket3bar://move` link. Touching the joystick stops it |
+| **Meeting actions** *(new, experimental)* | When a meeting turns the camera on (Zoom, Meet, Teams, FaceTime, any app), it can turn on Follow me or go to a saved shot. When the meeting ends (camera off for 5 s), it can stop Follow me, turn away to the ceiling, or go back to how it was before. Settings › When a meeting starts / When it ends |
 | **Framing** | Three modes: **Follow me** (face tracking that keeps panning with your body when you look away, hurries when you near the edge of the picture, keeps pace with how fast you're moving across the room and up or down, and if you walk out of it keeps going the way you were heading for a moment; if you're still gone, it turns back to where it last saw you and waits there), **Hold shot** (stays where you point it) and **Free** (the camera moves on its own). Settings › Debug windows shows the camera picture with every face, body and hand it finds, and why |
 | **Gimbal** | DJI-style joystick (drag the knob; further out turns faster; double-click to straighten), **Level** (straight ahead, back to the horizon setting Find the horizon found), and turning between front and selfie |
-| **Find the horizon** | In the Debug window's Horizon tab: zooms out and measures the tilt from the room's vertical edges (door frames, furniture, corners) a little either side, then adjusts the horizon until it's within half a degree. Level and Re-centre keep that setting; Reset to 0° forgets it. If your eye disagrees (it's good to about a degree), right-click Tilt horizon in the menu › Use this as level |
-| **Room view** | The Debug window's Room tab: **Scan the room** looks all the way round (about half a minute, then the camera goes back) and lays the views side by side with the straight edges it found. **Build 3D** turns the scan into a point cloud you can turn and zoom, using a Core ML build of Microsoft's MoGe-2 (small, MIT licence), downloaded once (36 MB) to `~/Library/Application Support/Pocket3Bar/models/`. It finds the floor, the walls, recesses and a sloping ceiling, and paints the photos onto them, saying what it's doing as it goes. **Cancel scan** stops a scan (so do Turn away and pointing the camera). While the 3D view is open it shows live where the camera points and a dot where you are, from the size of your face (from your body when you look away; faded where you were last seen once you're out of sight). The camera only turns, it can't measure distance, so the depth is the model's guess: the shape is right, not the size |
+| **Find the horizon** *(experimental)* | In the Debug window's Horizon tab: zooms out and measures the tilt from the room's vertical edges (door frames, furniture, corners) a little either side, then adjusts the horizon until it's within half a degree. Level and Re-centre keep that setting; Reset to 0° forgets it. If your eye disagrees (it's good to about a degree), right-click Tilt horizon in the menu › Use this as level |
+| **Room view** *(experimental: only ever tried in one room)* | The Debug window's Room tab: **Scan the room** looks all the way round (about half a minute, then the camera goes back) and lays the views side by side with the straight edges it found. **Build 3D** turns the scan into a point cloud you can turn and zoom, using a Core ML build of Microsoft's MoGe-2 (small, MIT licence), downloaded once (36 MB) to `~/Library/Application Support/Pocket3Bar/models/`. It finds the floor, the walls, recesses and a sloping ceiling, and paints the photos onto them, saying what it's doing as it goes. **Cancel scan** stops a scan (so do Turn away and pointing the camera). While the 3D view is open it shows live where the camera points and a dot where you are, from the size of your face (from your body when you look away; faded where you were last seen once you're out of sight). The camera only turns, it can't measure distance, so the depth is the model's guess: the shape is right, not the size |
 | **Click to point** | Click anywhere in the menu's preview, the Debug window or the room map, and the camera turns to put that spot in the middle |
 | **Turn away** | ⌃⌥H (or "Turn away for a moment" in the menu) points the camera straight up at the ceiling and then zooms all the way in, for a quick break; again to come back to the same shot, zoom and Follow me. The menu bar icon shows an eye with a slash meanwhile |
 | **Lens** | Zoom 1–4× and **Tilt horizon** (roll, shown from level: 0° is level even when the camera itself needs 1° to look straight; snaps to level when you slide back towards it). Click a slider's name to reset it |
 | **Saved shots** | Four slots that remember where the camera points (not screenshots), each with a small picture to recognise it. Click an empty one to save the current shot, click a saved one and the camera glides back to it (pan, tilt, zoom and horizon together, easing in and out). ⌥-click to replace, hover and click × (or right-click) to delete |
 | **Face tracking** | Follows the point between your eyes and glides there smoothly; keeps running with the menu closed |
-| **Hand gestures** | Raise an open hand, palm to the camera, fingers up and clear of your face, and hold it still for 1.5 s to turn Follow me on or off (a wave, or your chin on your hand, doesn't count). Watched only while the camera is on anyway: in a call, with Follow me, or with the preview. Off in Settings |
+| **Hand gestures** *(zoom and point are new and experimental)* | Hold your hand up, clear of your face, and keep it still. **Open hand**, palm to the camera (1.5 s): Follow me on or off. **Index finger up** (1 s): zoom in, again every moment you keep it up. **Raised fist**: zoom out, the same way. **Point sideways** (0.6 s): the camera turns that way until your hand comes down. A wave, or your chin on your hand, doesn't count. Thumbs up or down and the peace sign are ignored on purpose, because macOS uses them for video reactions. Watched only while the camera is on anyway: in a call, with Follow me, or with the preview. Off in Settings (zoom and point can be turned off on their own) |
 | **Shortcuts** | Global ⌃⌥ shortcuts that work in any app, plus `pocket3bar://` links for the Shortcuts app and Stream Deck (below) |
 | **Settings** | Joystick speed, tracking pace, eye line, live preview, open at login, open when a meeting starts, web panel (Settings at the bottom of the menu) |
 | **Live preview** | 16:9 preview with the face box and eye line |
@@ -37,8 +44,10 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 
 ## Build and install
 
+There's no download yet: you build it yourself from source, which takes about a minute.
+
 ```bash
-git clone https://github.com/travisoberlander/pocket3bar.git
+git clone https://github.com/filippocappa/pocket3bar.git
 cd pocket3bar
 ./scripts/make-signing-identity.sh   # optional, once: keeps the camera permission across rebuilds
 ./build.sh --install                 # builds and copies Pocket3Bar.app to ~/Applications
@@ -48,6 +57,8 @@ open ~/Applications/Pocket3Bar.app
 - The first time you turn on the preview or tracking, macOS asks for camera access. Allow it.
 - To start it with your Mac, turn on **Open at login** in Settings (at the bottom of the menu).
 - Without the signing identity the app is signed ad-hoc, which works, but macOS asks for camera access again after every rebuild.
+- To update: `git pull`, then `./build.sh --install` again.
+- To remove it: quit it from the menu, delete `~/Applications/Pocket3Bar.app`, and optionally `~/Library/Application Support/Pocket3Bar/` (saved shots, room scan, the depth model) and `~/Library/Logs/Pocket3Bar*.log`.
 
 ## Using it
 
@@ -81,6 +92,9 @@ open ~/Applications/Pocket3Bar.app
   | `pocket3bar://follow` · `hold` · `free` | Framing mode (`toggle-follow` switches Follow me) |
   | `pocket3bar://level` · `flip` · `privacy` | Level, turn round, turn away (and back) |
   | `pocket3bar://zoom/in` · `zoom/out` · `zoom/2.5` | Zoom |
+  | `pocket3bar://move/3/60` · `move/1/3/600` | Slow move to shot 3 over 60 s; from shot 1 to shot 3 over 10 min |
+  | `pocket3bar://push/in/30` · `push/out/30` | Slow zoom all the way in or out over 30 s, keeping the aim |
+  | `pocket3bar://stop` | Stop a slow move where it is |
   | `pocket3bar://show` · `settings` | Open the menu, or its settings |
   | `pocket3bar://debug` | Open the Debug window: tabs for Follow me, Hands, Horizon and Room (also Settings › Debug windows) |
   | `pocket3bar://horizon` | Find the horizon: look around a little and straighten the picture |
@@ -124,6 +138,15 @@ scripts/    make-signing-identity.sh
 build.sh    builds build/Pocket3Bar.app (--install copies it to ~/Applications)
 ```
 
+## Feedback
+
+This is a side project tested on one setup, so reports from other setups are the most useful thing you can send. [Open an issue](https://github.com/filippocappa/pocket3bar/issues) for bugs, setups where it misbehaves (lighting, rooms, other Macs, other firmware), or ideas. Pull requests are welcome too: `python3 -m unittest discover -s tests` should pass, and the README should say what changed.
+
+## Credits
+
+- [Travis Oberlander](https://github.com/travisoberlander) wrote the original [pocket3bar](https://github.com/travisoberlander/pocket3bar). It found that the Pocket 3 takes pan, tilt, zoom and roll over standard UVC in webcam mode, and it included the `uvcctl` USB helper, the panel server and web panel, the first face tracking and the meeting auto-open. This project builds on that work.
+- The room view's depth comes from [MoGe-2](https://github.com/microsoft/MoGe) by Microsoft (MIT).
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT, like the original. See [LICENSE](LICENSE).
