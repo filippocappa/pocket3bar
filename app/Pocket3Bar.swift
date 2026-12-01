@@ -584,9 +584,20 @@ final class Model: ObservableObject {
         turnedAway = true
         pauseTracking()
         start("point")
-        post("api/goto", ["pan": s.target?[0] ?? s.pan, "tilt": min(70, s.ranges.tilt[1])])
-        // Zoomed all the way in too, so even the ceiling shows only a blur of a corner.
-        post("api/zoom", ["zoom": s.ranges.zoom[1]])
+        // Straight up at the ceiling, then (once it's there, so the zoom doesn't sweep the
+        // room on the way) zoomed all the way in.
+        let up = min(90, s.ranges.tilt[1])
+        Task { @MainActor in
+            await run("api/goto", ["pan": s.target?[0] ?? s.pan, "tilt": up])
+            for _ in 0..<20 {
+                guard turnedAway else { return }
+                if let t = state?.tilt, t > up - 5 { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                await run(nil)
+            }
+            guard turnedAway else { return }
+            await run("api/zoom", ["zoom": s.ranges.zoom[1]])
+        }
         debugLog("turned away")
     }
 
