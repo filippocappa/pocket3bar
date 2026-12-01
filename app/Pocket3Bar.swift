@@ -173,7 +173,9 @@ final class Model: ObservableObject {
         }
     }
     var onGesture: (() -> Void)?
-    var onOpenDebug: (() -> Void)?
+    var onOpenDebug: ((DebugTab?) -> Void)?
+    /// The Debug window's tab (Room is its room scan).
+    @Published var debugTab: DebugTab = .follow
     @Published var levelling: String?
     @Published var levelResult: String?
 
@@ -199,7 +201,10 @@ final class Model: ObservableObject {
             var result = "Couldn't see enough vertical edges (door frames, furniture, corners) to tell. Try facing a part of the room with more of them."
             levelling = "Zooming out…"
             if zoom0 > 1.01 { await run("api/zoom", ["zoom": 1]) }
-            await run("api/focus", ["far": true])
+            // Autofocus stays on: a fixed "far" focus blurred the whole picture on the
+            // Pocket 3 (its focus numbers aren't the plain distance they look like), and
+            // with the camera turned off your face it focuses on the room anyway.
+            await run("api/focus", ["auto": true])
             // How far the picture is turned at a pan offset, and how many edges say so
             // (two tries: the first can miss while the camera wakes).
             @MainActor func look(_ dp: Double) async -> (deg: Double, n: Int)? {
@@ -251,7 +256,6 @@ final class Model: ObservableObject {
     }
     // MARK: Room view
     let room = Room()
-    var onOpenRoom: (() -> Void)?
 
     /// "Scan the room": one whole frame every 25° across the pan range, zoomed out and focused
     /// far, with the straight edges in each. Then everything goes back as it was.
@@ -2304,7 +2308,6 @@ struct SettingsPage: View {
                     toggle("Keep my size", $m.keepSize)
                     Text("While following, zooms slowly so your face stays the size it was when Follow me started, when you lean back or come closer. Setting the zoom yourself sets the new size.")
                         .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button("See what Follow me sees…") { m.onOpenDebug?() }.controlSize(.small)
                 }
             }
             card {
@@ -2348,6 +2351,17 @@ struct SettingsPage: View {
                 }
             }
             card {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Debug windows").font(.system(size: 12, weight: .semibold))
+                        Text("What the camera sees and why: Follow me, hands, the horizon, and the room scan in 3D.")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Button("Open") { m.onOpenDebug?(nil) }.controlSize(.small)
+                }
+                Divider()
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Web panel").font(.system(size: 12, weight: .semibold))
@@ -2543,9 +2557,38 @@ final class HUD {   // main thread only
     }
 }
 
+/// The tabs of the Debug window. The first three share the camera picture, each drawing
+/// only its own findings on it; Room is the room scan.
+enum DebugTab: String, CaseIterable { case follow = "Follow me", hands = "Hands", horizon = "Horizon", room = "Room" }
+
+/// The Debug window: a tab bar over the camera picture (or the room).
+struct DebugWindowView: View {
+    @ObservedObject var feed: DebugFeed
+    @ObservedObject var m: Model
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $m.debugTab) {
+                ForEach(DebugTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+            .padding(.vertical, 8)
+            // The camera picture is only needed on the first three tabs (Room turns the camera
+            // on itself while its 3D view shows where you are).
+            .onChange(of: m.debugTab) { _, t in
+                m.tracker.setDebug(t != .room, t != .room ? { [weak feed] d in feed?.d = d } : nil)
+            }
+            Divider()
+            if m.debugTab == .room { RoomView(room: m.room, m: m) }
+            else { DebugView(feed: feed, m: m, tab: m.debugTab) }
+        }
+        .frame(minWidth: 760, minHeight: 460)
+    }
+}
+
 struct DebugView: View {
     @ObservedObject var feed: DebugFeed
     @ObservedObject var m: Model
+    let tab: DebugTab
     @AppStorage("debugGrid") private var grid = true
 
     var body: some View {
@@ -2581,17 +2624,17 @@ struct DebugView: View {
     private func draw(_ c: GraphicsContext, _ d: TrackDebug, _ s: CGSize) {
         func P(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * s.width, y: p.y * s.height) }
         func R(_ r: CGRect) -> CGRect { CGRect(x: r.minX * s.width, y: r.minY * s.height, width: r.width * s.width, height: r.height * s.height) }
-        if grid {
+        if tab == .horizon {
             // A level grid (thirds, plus a stronger middle line) to judge the picture against.
             var g = Path()
             for f in [1.0 / 3, 2.0 / 3] {
                 g.move(to: CGPoint(x: 0, y: s.height * f)); g.addLine(to: CGPoint(x: s.width, y: s.height * f))
                 g.move(to: CGPoint(x: s.width * f, y: 0)); g.addLine(to: CGPoint(x: s.width * f, y: s.height))
             }
-            c.stroke(g, with: .color(.white.opacity(0.3)), lineWidth: 1)
+            if grid { c.stroke(g, with: .color(.white.opacity(0.3)), lineWidth: 1) }
             var mid = Path()
             mid.move(to: CGPoint(x: 0, y: s.height / 2)); mid.addLine(to: CGPoint(x: s.width, y: s.height / 2))
-            c.stroke(mid, with: .color(.white.opacity(0.7)), lineWidth: 1)
+            c.stroke(mid, with: .color(.white.opacity(grid ? 0.7 : 0)), lineWidth: 1)
             // The straight edges it found: magenta ones are the vertical ones that set the tilt.
             var vert = Path(), other = Path()
             for e in d.edges {
@@ -2619,6 +2662,17 @@ struct DebugView: View {
                        at: CGPoint(x: cx + cos(a) * r, y: cy - sin(a) * r - 4), anchor: .bottomTrailing)
             }
         }
+        // The face it follows, faintly, for the hands (they must be clear of it).
+        if tab == .hands, let f = d.face {
+            c.stroke(Path(roundedRect: R(f), cornerRadius: 4), with: .color(.white.opacity(0.5)), lineWidth: 1)
+        }
+        guard tab != .horizon else { return }
+        if tab == .follow { follow(c, d, s) } else { hands(c, d, s) }
+    }
+
+    private func follow(_ c: GraphicsContext, _ d: TrackDebug, _ s: CGSize) {
+        func P(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * s.width, y: p.y * s.height) }
+        func R(_ r: CGRect) -> CGRect { CGRect(x: r.minX * s.width, y: r.minY * s.height, width: r.width * s.width, height: r.height * s.height) }
         // Where it aims the eyes, and the box where it doesn't bother moving.
         let dead = R(d.dead)
         c.stroke(Path(dead), with: .color(.yellow.opacity(0.7)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
@@ -2648,6 +2702,10 @@ struct DebugView: View {
             var line = Path(); line.move(to: e); line.addLine(to: a)
             c.stroke(line, with: .color(col.opacity(0.8)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
         }
+    }
+
+    private func hands(_ c: GraphicsContext, _ d: TrackDebug, _ s: CGSize) {
+        func P(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * s.width, y: p.y * s.height) }
         // Hands: the skeleton, green if it counts as an open hand.
         let bones: [[Int]] = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [0, 9, 10, 11, 12], [0, 13, 14, 15, 16], [0, 17, 18, 19, 20]]
         for hand in d.hands {
@@ -2689,7 +2747,22 @@ struct DebugView: View {
                 Toggle("Follow me", isOn: Binding(get: { m.trackMode == .on },
                                                   set: { m.setTracking($0 ? .on : .off) }))
                     .toggleStyle(.switch).controlSize(.small)
+                switch tab {
+                case .follow: followStats(d)
+                case .hands: handStats(d)
+                default: horizonStats(d)
+                }
+                Button("Open log") {
+                    NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser
+                        .appendingPathComponent("Library/Logs/Pocket3Bar.log"))
+                }.controlSize(.small)
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .padding(14)
+        }
+    }
 
+    @ViewBuilder private func followStats(_ d: TrackDebug) -> some View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Face").font(.system(size: 11, weight: .semibold))
                     row("faces found", d.faces.isEmpty ? "none" : d.faces.map { String(format: "%.0f%%", $0.1 * 100) }.joined(separator: ", "))
@@ -2701,6 +2774,18 @@ struct DebugView: View {
                     row("keep my size", m.keepSize ? (d.size ?? "waiting for Follow me") : "off (Settings)")
                 }
                 VStack(alignment: .leading, spacing: 4) {
+                    Text("Camera").font(.system(size: 11, weight: .semibold))
+                    row("video", String(format: "%.0f × %.0f", d.frameSize.width, d.frameSize.height))
+                    row("real picture", String(format: "%.0f × %.0f", d.pictureSize.width, d.pictureSize.height))
+                    row("view", d.span)
+                    row("pan direction", d.mirrored ? "flipped" : "normal")
+                }
+                Text("Green box: the face it follows. Grey: other faces. Yellow cross: where it puts your eyes; inside the dashed yellow box it doesn't move. Blue: bodies. Click the picture to point the camera there.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private func handStats(_ d: TrackDebug) -> some View {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Hand gesture").font(.system(size: 11, weight: .semibold))
                     row("gestures", d.gestures ? "on" : "off (Settings)")
                     row("hands found", d.hands.isEmpty ? "none" : "\(d.hands.count)")
@@ -2710,12 +2795,15 @@ struct DebugView: View {
                     ProgressView(value: min(d.palmHeld, d.palmNeeded), total: d.palmNeeded)
                         .controlSize(.small)
                     if let ms = d.handMs { row("hand look", String(format: "%.0f ms, 4 a second", ms)) }
-                    Text("Raise an open hand, fingers up, away from your face, and hold it still for 1.5 s. It's the only gesture: it turns Follow me on or off.")
+                    Text("Raise an open hand, fingers up, away from your face, and hold it still for 1.5 s. It's the only gesture: it turns Follow me on or off. Green hand: open hand; orange: seen, but not counted (the note says why). Outside this window it's watched only while the camera is on anyway: in a call, with Follow me, or with the preview.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
+    }
+
+    @ViewBuilder private func horizonStats(_ d: TrackDebug) -> some View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Level").font(.system(size: 11, weight: .semibold))
-                    Toggle("Level grid", isOn: $grid).toggleStyle(.switch).controlSize(.mini)
+                    Toggle("Thirds grid", isOn: $grid).toggleStyle(.switch).controlSize(.mini)
                     row("picture tilt", d.lean.map { abs($0) < 0.5 ? "level" :
                         String(format: "%.1f° %@", abs($0), $0 > 0 ? "up to the right" : "down to the right") } ?? "can't tell")
                     row("vertical edges", d.leanCount > 0 ? "\(d.leanCount) agree" : "too few")
@@ -2733,32 +2821,12 @@ struct DebugView: View {
                         Button("Use this as level") { if let r = m.state?.roll { m.useAsLevel(Int(r)) } }
                             .disabled(m.state.map { Int($0.roll) == m.levelRoll } ?? true)
                     }.controlSize(.small).disabled(m.levelling != nil)
-                    Button("Room view…") { m.onOpenRoom?() }.controlSize(.small)
                     if let r = m.levelResult {
                         Text(r).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text("With Level grid on: magenta lines are the vertical edges it found (door frames, furniture, corners), and the dashed magenta line is a true vertical as the camera sees it. Vertical edges stay vertical wherever the camera points, unlike horizontal ones, which slant with perspective. Cyan: Vision's own horizon guess, for comparison. Find the horizon zooms out, focuses far, looks ahead and a little either side with the camera level, and straightens the horizon until it's within half a degree. Re-centre points straight ahead and goes back to that setting; Reset to 0° forgets it; Use this as level keeps the current setting instead (also by right-clicking Tilt horizon in the menu).")
+                    Text("Magenta lines are the vertical edges it found (door frames, furniture, corners), and the dashed magenta line is a true vertical as the camera sees it. Vertical edges stay vertical wherever the camera points, unlike horizontal ones, which slant with perspective. Cyan: Vision's own horizon guess, for comparison. Find the horizon zooms out, looks ahead and a little either side with the camera level, and straightens the horizon until it's within half a degree. Re-centre points straight ahead and goes back to that setting; Reset to 0° forgets it; Use this as level keeps the current setting instead (also by right-clicking Tilt horizon in the menu).")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Camera").font(.system(size: 11, weight: .semibold))
-                    row("video", String(format: "%.0f × %.0f", d.frameSize.width, d.frameSize.height))
-                    row("real picture", String(format: "%.0f × %.0f", d.pictureSize.width, d.pictureSize.height))
-                    row("view", d.span)
-                    row("pan direction", d.mirrored ? "flipped" : "normal")
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Green box: the face it follows. Grey: other faces. Yellow cross: where it puts your eyes; inside the dashed yellow box it doesn't move. Blue: bodies. Orange hand: seen, but not an open hand (the note says why); green: open hand.")
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-                Button("Open log") {
-                    NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser
-                        .appendingPathComponent("Library/Logs/Pocket3Bar.log"))
-                }.controlSize(.small)
-            }
-            .font(.system(size: 11, design: .monospaced))
-            .padding(14)
-        }
     }
 }
 
@@ -4379,7 +4447,6 @@ struct RoomView: View {
                 }
             }
         }
-        .frame(minWidth: 760, minHeight: 420)
     }
 }
 
@@ -4407,7 +4474,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var hotkeys: HotKeys?
     let hud = HUD()
     var debugWindow: NSWindow?
-    var roomWindow: NSWindow?
     let debugFeed = DebugFeed()
 
     func applicationWillFinishLaunching(_ n: Notification) {
@@ -4423,8 +4489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.onMeetingStart = { [weak self] in self?.show() }
             model.onHotkeysChange = { [weak self] in self?.installHotkeys() }
             model.onGesture = { [weak self] in self?.perform("toggle-follow") }
-            model.onOpenDebug = { [weak self] in self?.openDebug() }
-            model.onOpenRoom = { [weak self] in self?.openRoom() }
+            model.onOpenDebug = { [weak self] t in self?.openDebug(t) }
         }
         installHotkeys()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -4516,54 +4581,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ n: Notification) {
-        if let w = n.object as? NSWindow, w === roomWindow {
-            // Made afresh next time, so its 3D view starts (and stops) looking for you again.
-            MainActor.assumeIsolated { model.locating(false) }
-            roomWindow = nil
-            return
-        }
         guard let w = n.object as? NSWindow, w === debugWindow else { return }
-        MainActor.assumeIsolated { model.tracker.setDebug(false, nil) }
+        // Made afresh next time, so the camera and the room's 3D view start (and stop) again.
+        MainActor.assumeIsolated { model.tracker.setDebug(false, nil); model.locating(false) }
         debugWindow = nil
     }
 
-    /// "What Follow me sees": the whole camera frame with everything it found drawn on top.
-    func openDebug() {
+    /// The Debug window: the camera frame with everything Follow me, the hand gesture and
+    /// the horizon find drawn on top, one tab each, and the room scan.
+    func openDebug(_ tab: DebugTab? = nil) {
         hide()
         NSApp.activate(ignoringOtherApps: true)
-        if let w = debugWindow { w.makeKeyAndOrderFront(nil); return }
         MainActor.assumeIsolated {
             let feed = debugFeed
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 560),
+            let was = model.debugTab
+            if let tab { model.debugTab = tab }
+            if let w = debugWindow { w.makeKeyAndOrderFront(nil); return }
+            if tab == nil && was == .room { model.debugTab = .follow }
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 640),
                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-            w.title = "Follow me: what it sees"
+            w.title = "Debug"
             w.isReleasedWhenClosed = false
-            w.contentView = NSHostingView(rootView: DebugView(feed: feed, m: model))
+            w.contentView = NSHostingView(rootView: DebugWindowView(feed: feed, m: model))
             w.center()
             w.delegate = self
             debugWindow = w
             w.makeKeyAndOrderFront(nil)
-            model.tracker.setDebug(true) { [weak feed] d in feed?.d = d }
+            if model.debugTab != .room { model.tracker.setDebug(true) { [weak feed] d in feed?.d = d } }
         }
     }
 
-    /// The room view: a scan of the room as a lines map, and in 3D.
-    func openRoom() {
-        hide()
-        NSApp.activate(ignoringOtherApps: true)
-        if let w = roomWindow { w.makeKeyAndOrderFront(nil); return }
-        MainActor.assumeIsolated {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 620),
-                             styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-            w.title = "Room"
-            w.isReleasedWhenClosed = false
-            w.delegate = self
-            w.contentView = NSHostingView(rootView: RoomView(room: model.room, m: model))
-            w.center()
-            roomWindow = w
-            w.makeKeyAndOrderFront(nil)
-        }
-    }
+    /// The room scan: the Debug window's Room tab.
+    func openRoom() { openDebug(.room) }
 
     func openSettings() {
         show()
