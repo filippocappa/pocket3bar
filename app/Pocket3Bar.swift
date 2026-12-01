@@ -31,6 +31,7 @@ struct Preset: Decodable { let pan: Double; let tilt: Double; let zoom: Double; 
 struct CamState: Decodable {
     let pan: Double, tilt: Double, zoom: Double, roll: Double
     let hold: Bool
+    let target: [Double]?   // where the gimbal is being held, if it is
     let facing: String
     let ranges: Ranges
     let warning: String?   // the camera differs from the one Pocket3Bar was tested with
@@ -86,10 +87,13 @@ final class Model: ObservableObject {
     @Published var pace = UserDefaults.standard.object(forKey: "pace") as? Double ?? 3 {
         didSet { tracker.pace = pace; UserDefaults.standard.set(pace, forKey: "pace") }
     }
-    /// Degrees per arrow press.
-    @Published var speed = UserDefaults.standard.object(forKey: "step") as? Double ?? 3 {
-        didSet { UserDefaults.standard.set(speed, forKey: "step") }
+    /// Joystick top speed, 1 slow … 10 fast.
+    @Published var speed = UserDefaults.standard.object(forKey: "joySpeed") as? Double ?? 5 {
+        didSet { UserDefaults.standard.set(speed, forKey: "joySpeed") }
     }
+    /// The tile action that's under way ("flip" or "level"), for its animation.
+    @Published var busy: String?
+    private var busySince = 0.0
     @Published var face: CGRect?           // normalized, top-left origin
     @Published var eyes: CGPoint?          // between the eyes, normalized, top-left origin
     @Published var zoomDraft: Double?      // while dragging the zoom slider
@@ -137,9 +141,10 @@ final class Model: ObservableObject {
         tracker.pace = pace
         _ = tracker.previewLayer
         tracker.onProblem = { [weak self] p in Task { @MainActor in self?.videoProblem = p } }
-        Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        RunLoop.main.add(t, forMode: .common)
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkMeeting() }
         }
@@ -164,8 +169,10 @@ final class Model: ObservableObject {
     private var tickCount = 0
     func tick() {
         tickCount += 1
-        // Poll fast while the menu is open, slowly otherwise (for the icon).
-        if popoverOpen || tickCount % 5 == 0 { if moveTimer == nil { refresh() } }
+        // Poll fast during a tile action, every 0.7 s while the menu is open, slowly
+        // otherwise (for the icon).
+        if busy == nil && tickCount % 2 == 0 { return }
+        if popoverOpen || tickCount % 5 == 0 || busy != nil { if moveTimer == nil { refresh() } }
     }
 
     func refresh() { Task { await run(nil) } }
@@ -176,6 +183,7 @@ final class Model: ObservableObject {
             if let s = try? JSONDecoder().decode(CamState.self, from: data) {
                 state = s
                 tracker.zoom = s.zoom
+                arrived()
             }
             error = nil
             serverDown = false
@@ -246,23 +254,49 @@ final class Model: ObservableObject {
     /// Pointing the camera by hand ends Follow me; the camera then holds the new shot.
     func pauseTracking() { if trackMode != .off { setTracking(.off) } }
 
-    func startMove(_ dx: Double, _ dy: Double) {
-        stopMove()
-        pauseTracking()
-        let step = { [weak self] in
-            guard let self else { return }
-            self.post("api/nudge", ["pan": dx * self.speed, "tilt": dy * self.speed])
+    /// Joystick: (x, y) in -1...1, right and up positive. Sends a pan/tilt speed, renewed
+    /// while the stick is held (the server eases it and stops it if it isn't renewed).
+    private var joy: (x: Double, y: Double)?
+    func joystick(_ x: Double, _ y: Double) {
+        if joy == nil {
+            pauseTracking()
+            // .common: a default-mode timer doesn't fire while the mouse button is down.
+            let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in Task { @MainActor in self?.sendJoy() } }
+            RunLoop.main.add(t, forMode: .common)
+            moveTimer = t
         }
-        step()
-        moveTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { _ in
-            Task { @MainActor in step() }
-        }
+        joy = (x, y)
+        sendJoy()
     }
-    func stopMove() { moveTimer?.invalidate(); moveTimer = nil }
+    private var lastJoySend = 0.0
+    private func sendJoy() {
+        guard let j = joy else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastJoySend > 0.08 else { return }
+        lastJoySend = now
+        // Gentle near the centre for fine framing, faster at the edge; slower when zoomed in.
+        let top = (8 + speed * 6) / max(1, state?.zoom ?? 1)
+        let curve = { (v: Double) in (v < 0 ? -1 : 1) * pow(abs(v), 1.7) * top }
+        API.send("api/glide", ["pan": curve(j.x), "tilt": curve(j.y)])
+    }
+    func joystickEnd() {
+        joy = nil
+        moveTimer?.invalidate(); moveTimer = nil
+        API.send("api/glide", ["pan": 0, "tilt": 0])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.refresh() }
+    }
 
-    func level() { pauseTracking(); post("api/level") }
-    func recentre() { pauseTracking(); post("api/recentre") }
-    func flip() { pauseTracking(); post("api/flip") }
+    func recentre() { start("level"); pauseTracking(); post("api/recentre") }
+    func flip() { start("flip"); pauseTracking(); post("api/flip") }
+
+    /// Mark a tile action as under way; `arrived` clears it once the camera gets there.
+    private func start(_ action: String) { busy = action; busySince = CACurrentMediaTime() }
+    private func arrived() {
+        guard busy != nil, let s = state else { return }
+        let t = CACurrentMediaTime() - busySince
+        let there = s.target.map { abs(s.pan - $0[0]) < 4 && abs(s.tilt - $0[1]) < 4 } ?? true
+        if (t > 0.8 && there) || t > 6 { busy = nil }
+    }
     func preset(_ i: Int, save: Bool) {
         if save { post("api/preset/save", ["slot": i]) }
         else if state?.presets[String(i)] != nil { pauseTracking(); post("api/preset/recall", ["slot": i]) }
@@ -561,10 +595,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private func step(_ now: Double) {
         guard let e = eyes, !busy, now - lastStep >= 0.1 else { return }
         let ex = Double(e.x) - 0.5, ey = Double(e.y) - EYE_Y
-        let START = 0.07, STOP = 0.025
+        let START = 0.05, STOP = 0.02
         movingX = abs(ex) > (movingX ? STOP : START)
         movingY = abs(ey) > (movingY ? STOP : START * 1.3)
-        let gain = 0.5 + pace * 0.3, vmax = 6 + pace * 6
+        let gain = 0.8 + pace * 0.45, vmax = 12 + pace * 10   // pace 3: 2.15/s, up to 42 deg/s
         let lim = { (x: Double) in max(-vmax, min(vmax, x)) }
         let vpan = movingX ? panSign * lim(ex * (spanX / zoom) * gain) : 0
         let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain) : 0
@@ -638,62 +672,75 @@ struct Tile: ViewModifier {
 }
 extension View { func tile(_ radius: CGFloat = 12) -> some View { modifier(Tile(radius: radius)) } }
 
-/// A button that reports press and release, for "hold to keep moving".
-struct PressButton: View {
-    let symbol: String
-    let action: (Bool) -> Void   // true = pressed, false = released
-    @State private var down = false
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 13, weight: .bold))
-            .foregroundStyle(down ? Color.accentColor : Color.primary.opacity(0.7))
-            .frame(width: 36, height: 36)
-            .background(Circle().fill(down ? Color.accentColor.opacity(0.18) : Color.clear))
-            .contentShape(Circle())
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in if !down { down = true; action(true) } }
-                .onEnded { _ in down = false; action(false) })
-    }
-}
-
-/// Round pad: hold an arrow to keep turning; the knob in the middle levels the tilt.
+/// Round joystick like the one in DJI's app: drag the knob (or press anywhere on the pad)
+/// and the camera turns that way, faster the further out you go; let go and it stops.
 struct Joystick: View {
     @ObservedObject var m: Model
+    @State private var knob: CGSize = .zero
+    @State private var active = false
+    let size: CGFloat = 120, knobSize: CGFloat = 40
+    var reach: CGFloat { (size - knobSize) / 2 - 4 }
+
     var body: some View {
         ZStack {
-            Circle().fill(Color.primary.opacity(0.06))
-            VStack { PressButton(symbol: "chevron.up") { $0 ? m.startMove(0, 1) : m.stopMove() }; Spacer() }.padding(4)
-            VStack { Spacer(); PressButton(symbol: "chevron.down") { $0 ? m.startMove(0, -1) : m.stopMove() } }.padding(4)
-            HStack { PressButton(symbol: "chevron.left") { $0 ? m.startMove(-1, 0) : m.stopMove() }; Spacer() }.padding(4)
-            HStack { Spacer(); PressButton(symbol: "chevron.right") { $0 ? m.startMove(1, 0) : m.stopMove() } }.padding(4)
-            Button(action: { m.level() }) {
-                Circle().fill(Color(nsColor: .controlColor))
-                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
-                    .frame(width: 28, height: 28)
+            Circle().fill(Color.primary.opacity(active ? 0.09 : 0.06))
+            Circle().strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            ForEach(0..<4) { i in
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color.primary.opacity(0.35))
+                    .offset(y: -size / 2 + 13)
+                    .rotationEffect(.degrees(Double(i) * 90))
             }
-            .buttonStyle(.plain)
-            .help("Level: tilt back to straight")
+            Circle()
+                .fill(Color(nsColor: .controlColor))
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+                .overlay(Circle().fill(Color.accentColor.opacity(active ? 0.9 : 0)).padding(13))
+                .shadow(color: .black.opacity(0.22), radius: active ? 4 : 2, y: 1)
+                .frame(width: knobSize, height: knobSize)
+                .offset(knob)
         }
-        .frame(width: 120, height: 120)
+        .frame(width: size, height: size)
+        .contentShape(Circle())
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { g in
+                // Pressing on the pad moves the knob there; dragging moves it with the pointer.
+                var v = CGSize(width: g.location.x - size / 2, height: g.location.y - size / 2)
+                let d = hypot(v.width, v.height)
+                if d > reach { v = CGSize(width: v.width * reach / d, height: v.height * reach / d) }
+                active = true
+                withAnimation(.interactiveSpring(response: 0.15)) { knob = v }
+                m.joystick(Double(v.width / reach), Double(-v.height / reach))
+            }
+            .onEnded { _ in
+                active = false
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) { knob = .zero }
+                m.joystickEnd()
+            })
+        .help("Drag to point the camera. The further you drag, the faster it turns.")
     }
 }
 
 /// Big two-line button with a round icon, like a Control Center module.
 struct ActionTile: View {
     let title: String, subtitle: String, symbol: String
+    var working = false        // the camera is on its way: spin the icon
+    var workingText = ""
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.primary)
-                    .frame(width: 28, height: 28)
-                    .background(Circle().fill(Color.primary.opacity(0.08)))
+                TimelineView(.animation(paused: !working)) { t in
+                    Image(systemName: symbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(working ? Color.white : Color.primary)
+                        .rotationEffect(.degrees(working ? t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.1) / 1.1 * 360 : 0))
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(working ? Color.accentColor : Color.primary.opacity(0.08)))
+                }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(working ? workingText : subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }
@@ -701,8 +748,11 @@ struct ActionTile: View {
             .frame(maxWidth: .infinity, minHeight: 52)
             .contentShape(Rectangle())
             .tile()
+            .scaleEffect(working ? 0.97 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: working)
         }
         .buttonStyle(.plain)
+        .disabled(working)
     }
 }
 
@@ -750,12 +800,6 @@ struct PanelView: View {
                 }
             }
             Spacer()
-            Button(action: openSettings) {
-                Image(systemName: "gearshape").font(.system(size: 14)).foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Settings")
         }
         .padding(.horizontal, 4).padding(.top, 2)
     }
@@ -772,9 +816,6 @@ struct PanelView: View {
             Preview(layer: m.tracker.previewLayer)
             GeometryReader { g in
                 if m.trackMode == .on {
-                    // where the eyes are being placed: the portrait eye line
-                    Rectangle().fill(Color.white.opacity(0.3)).frame(height: 1)
-                        .offset(y: 0.38 * g.size.height)
                     if let f = m.face {
                         RoundedRectangle(cornerRadius: 6).stroke(Color.green.opacity(0.75), lineWidth: 1.5)
                             .frame(width: f.width * g.size.width, height: f.height * g.size.height)
@@ -828,9 +869,9 @@ struct PanelView: View {
         switch m.framing {
         case .follow:
             return m.trackStatus.isEmpty || m.trackStatus == "Following your eyes."
-                ? "The Mac keeps your face in the middle of the shot." : m.trackStatus
-        case .hold: return "The camera stays exactly where you point it."
-        case .free: return "The camera moves on its own. Smoothest with the Pocket's own tracking."
+                ? "Your Mac watches the picture and turns the camera to keep your face centred." : m.trackStatus
+        case .hold: return "The camera stays still where you left it. Point it with the joystick."
+        case .free: return "Pocket3Bar lets go of the camera, so it moves by itself: its own ActiveTrack, or it follows how you hold it."
         }
     }
 
@@ -838,9 +879,11 @@ struct PanelView: View {
         HStack(spacing: 8) {
             ActionTile(title: s.pan > 90 ? "Turn to front" : "Turn to selfie",
                        subtitle: s.pan > 90 ? "Facing selfie" : "Facing front",
-                       symbol: "arrow.triangle.2.circlepath") { m.flip() }
+                       symbol: "arrow.triangle.2.circlepath",
+                       working: m.busy == "flip", workingText: "Turning round…") { m.flip() }
             ActionTile(title: "Level", subtitle: "Straight ahead",
-                       symbol: "scope") { m.recentre() }
+                       symbol: "scope",
+                       working: m.busy == "level", workingText: "Straightening…") { m.recentre() }
         }
     }
 
@@ -913,15 +956,14 @@ struct PanelView: View {
     }
 
     var footer: some View {
-        HStack {
-            Button("Open web panel") { NSWorkspace.shared.open(BASE) }
-            Spacer()
-            Button("Quit") { NSApp.terminate(nil) }
+        VStack(spacing: 0) {
+            MenuRow(title: "Open Web Panel…", shortcut: "") { NSWorkspace.shared.open(BASE) }
+            MenuRow(title: "Settings…", shortcut: "⌘,", action: openSettings)
+                .keyboardShortcut(",", modifiers: .command)
+            MenuRow(title: "Quit Pocket3Bar", shortcut: "⌘Q") { NSApp.terminate(nil) }
+                .keyboardShortcut("q", modifiers: .command)
         }
-        .buttonStyle(.plain)
-        .font(.system(size: 12))
-        .foregroundStyle(Color.accentColor)
-        .padding(.horizontal, 4).padding(.bottom, 2)
+        .padding(.horizontal, -6).padding(.bottom, -4)
     }
 }
 
@@ -955,6 +997,29 @@ struct Segmented<T: Hashable>: View {
     }
 }
 
+/// A row like a native menu item: full width, highlighted under the pointer.
+struct MenuRow: View {
+    let title: String, shortcut: String
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Text(title).font(.system(size: 13))
+                Spacer()
+                Text(shortcut).font(.system(size: 12)).foregroundStyle(hover ? Color.white.opacity(0.8) : Color.secondary)
+            }
+            .foregroundStyle(hover ? Color.white : Color.primary)
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hover ? Color.accentColor : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+    }
+}
+
 struct ShotBackground: ViewModifier {
     let filled: Bool
     func body(content: Content) -> some View {
@@ -963,28 +1028,35 @@ struct ShotBackground: ViewModifier {
     }
 }
 
+/// A settings slider with its two ends named, the same width in every row.
+struct RangeSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let low: String, high: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(low).font(.caption).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
+            Slider(value: Binding(get: { value }, set: { value = $0.rounded() }), in: range).frame(width: 170)
+            Text(high).font(.caption).foregroundStyle(.secondary).frame(width: 36, alignment: .leading)
+        }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var m: Model
     var body: some View {
         Form {
             Section {
-                LabeledContent("Step size") {
-                    HStack {
-                        Slider(value: $m.speed, in: 1...10, step: 1)
-                        Text("\(Int(m.speed))°").monospacedDigit().frame(width: 30, alignment: .trailing)
-                    }
+                LabeledContent("Joystick speed") {
+                    RangeSlider(value: $m.speed, range: 1...10, low: "Slow", high: "Fast")
                 }
             } header: { Text("Pointing the camera") } footer: {
-                Text("How far the camera turns each time you press an arrow. Hold an arrow to keep turning.")
+                Text("How fast the camera turns with the joystick pushed all the way out.")
                     .foregroundStyle(.secondary)
             }
             Section {
                 LabeledContent("Pace") {
-                    HStack {
-                        Text("Gentle").font(.caption).foregroundStyle(.secondary)
-                        Slider(value: $m.pace, in: 1...5, step: 1)
-                        Text("Quick").font(.caption).foregroundStyle(.secondary)
-                    }
+                    RangeSlider(value: $m.pace, range: 1...5, low: "Gentle", high: "Quick")
                 }
             } header: { Text("Follow me") } footer: {
                 Text("How fast the camera catches up when you move. Gentle is calmer and smoother; Quick keeps up with fast movement but can look jumpy.")
@@ -1160,20 +1232,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func openSettings() {
         hide()
         if settings == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(m: model)))
+            let host = NSHostingController(rootView: SettingsView(m: model))
+            let w = NSWindow(contentViewController: host)
             w.title = "Pocket3Bar Settings"
             w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
+            // Size it before centring: it would otherwise grow up from the centre to the top
+            // of the screen once SwiftUI lays it out.
+            w.setContentSize(host.view.fittingSize)
+            w.center()
             settings = w
         }
         NSApp.activate(ignoringOtherApps: true)
-        settings?.center()
         settings?.makeKeyAndOrderFront(nil)
     }
 
     @objc func handleURL(_ e: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
         let url = e.paramDescriptor(forKeyword: keyDirectObject)?.stringValue ?? ""
         if url.hasPrefix("pocket3bar://show") { DispatchQueue.main.async { self.show() } }
+        if url.hasPrefix("pocket3bar://settings") { DispatchQueue.main.async { self.openSettings() } }
         if url.hasPrefix("pocket3bar://track") {
             let on = !url.hasSuffix("off")
             DispatchQueue.main.async { MainActor.assumeIsolated { self.model.setTracking(on ? .on : .off) } }
