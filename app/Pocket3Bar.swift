@@ -284,7 +284,7 @@ final class Model: ObservableObject {
                 let t = tracker
                 let (img, edges) = await withCheckedContinuation { c in t.grab { c.resume(returning: ($0, $1)) } }
                 if let img {
-                    got.append(ScanStop(pan: at.0, tilt: at.1, image: img, edges: edges))
+                    got.append(ScanStop(pan: at.0, tilt: at.1, image: img, edges: edges, half: Lens.picture(portrait: tracker.portraitVideo).x))
                     room.stops = got.sorted { $0.pan < $1.pan }
                 }
             }
@@ -1140,13 +1140,6 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         guard let px = CMSampleBufferGetImageBuffer(sb) else { return }
         let now = CACurrentMediaTime()
-        if let g = grabDone {
-            grabDone = nil
-            let full = CIImage(cvPixelBuffer: px)
-            let k = min(1, 960 / max(full.extent.width, full.extent.height))
-            let small = full.transformed(by: CGAffineTransform(scaleX: k, y: k))
-            g(ci.createCGImage(small, from: small.extent), Level.edges(full, dim: 640))
-        }
         // The picture people see (this preview, and most meeting apps) is a centred 16:9
         // crop. When the Pocket 3 sends portrait video (screen turned vertical) that crop is
         // only the middle strip, so work in the crop's coordinates, not the full frame's.
@@ -1167,6 +1160,14 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let vis = CGRect(x: left * bw, y: (1 - top - hv) * bh, width: wv * bw, height: hv * bh)
         let pic = CIImage(cvPixelBuffer: px).cropped(to: vis)
             .transformed(by: CGAffineTransform(translationX: -vis.minX, y: -vis.minY))
+        // A room-scan picture: only the picture itself (in portrait video the black bars
+        // around it would read as surfaces to the depth model).
+        if let g = grabDone {
+            grabDone = nil
+            let k = min(1, 960 / max(pic.extent.width, pic.extent.height))
+            let small = pic.transformed(by: CGAffineTransform(scaleX: k, y: k))
+            g(ci.createCGImage(small, from: small.extent), Level.edges(pic, dim: 640))
+        }
 
         if horizonDone != nil {
             if horizonUntil == 0 { horizonUntil = now + horizonFor }
@@ -2583,7 +2584,9 @@ struct DebugView: View {
 
 /// One look from "Scan the room": the whole frame (small), its straight edges, and where the
 /// camera pointed (degrees).
-struct ScanStop { let pan: Double; let tilt: Double; let image: CGImage; let edges: [Edge] }
+/// One picture of a room scan: where the camera pointed, the 16:9 picture, its straight edges,
+/// and tan of half the picture's width (how wide it sees).
+struct ScanStop { let pan: Double; let tilt: Double; let image: CGImage; let edges: [Edge]; let half: Double }
 
 /// The points of the 3D view, packed x y z (metres, y up, -z ahead at pan 0 of the scan's middle)
 /// and r g b.
@@ -2700,6 +2703,53 @@ enum Depth {
         return Map(d: out, w: w, h: h, rect: CGRect(x: rect.minX * sx, y: rect.minY * sy, width: rect.width * sx, height: rect.height * sy))
     }
 
+    /// Solves M x = r (n × n, row-major) by Gaussian elimination; nil if it's singular.
+    static func solve(_ M: [Double], _ r: [Double], _ n: Int) -> [Double]? {
+        var a = M, b = r
+        for c in 0..<n {
+            guard let p = (c..<n).max(by: { abs(a[$0 * n + c]) < abs(a[$1 * n + c]) }), abs(a[p * n + c]) > 1e-12 else { return nil }
+            if p != c { for j in 0..<n { a.swapAt(p * n + j, c * n + j) }; b.swapAt(p, c) }
+            for i in (c + 1)..<n {
+                let f = a[i * n + c] / a[c * n + c]
+                guard f != 0 else { continue }
+                for j in c..<n { a[i * n + j] -= f * a[c * n + j] }
+                b[i] -= f * b[c]
+            }
+        }
+        var x = [Double](repeating: 0, count: n)
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            var s = b[i]
+            for j in (i + 1)..<n { s -= a[i * n + j] * x[j] }
+            x[i] = s / a[i * n + i]
+        }
+        return x
+    }
+
+    /// The last scan's pictures and depth maps, kept for checking what the model saw.
+    static var scanDir: URL { dir.deletingLastPathComponent().appendingPathComponent("last-scan") }
+    static func save(_ s: ScanStop, _ m: Map) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: scanDir, withIntermediateDirectories: true)
+        let name = String(format: "%+04.0f", s.pan)
+        func write(_ img: CGImage, _ file: String, _ type: CFString) {
+            let url = scanDir.appendingPathComponent(file) as CFURL
+            guard let d = CGImageDestinationCreateWithURL(url, type, 1, nil) else { return }
+            CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
+        }
+        write(s.image, "view\(name).jpg", "public.jpeg" as CFString)
+        // Depth of the picture's part of the map: white = near.
+        let x0 = Int(m.rect.minX.rounded(.up)), y0 = Int(m.rect.minY.rounded(.up))
+        let w = Int(m.rect.maxX) - x0, h = Int(m.rect.maxY) - y0
+        guard w > 0, h > 0 else { return }
+        let lo = m.d.min() ?? 0, hi = max((m.d.max() ?? 1), lo + 1e-6)
+        var px = [UInt8](repeating: 0, count: w * h)
+        for y in 0..<h { for x in 0..<w { px[y * w + x] = UInt8(max(0, min(255, (m.d[(y0 + y) * m.w + x0 + x] - lo) / (hi - lo) * 255))) } }
+        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0), let img = ctx.makeImage() else { return }
+        write(img, "depth\(name).png", "public.png" as CFString)
+        debugLog(String(format: "room 3D: view %.0f° nearness %.3f…%.3f", s.pan, lo, hi))
+    }
+
     /// The views' pixels as points in one room. The camera only turns (it doesn't move), so
     /// each pixel is a direction; the model's nearness gives the distance along it. Its
     /// nearness is relative to each picture, so each view is scaled to match its neighbour
@@ -2709,7 +2759,7 @@ enum Depth {
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .all
         let model = try VNCoreMLModel(for: MLModel(contentsOf: compiled, configuration: cfg))
-        let T = Lens.halfWidth
+        guard let T = stops.first?.half else { throw Failure(errorDescription: "no pictures to build from.") }
         let mid = stops.map(\.pan).reduce(0, +) / Double(stops.count)
         struct View {
             let s: ScanStop, map: Map, rgb: [UInt8], aspect: Double, yaw: Double
@@ -2725,6 +2775,7 @@ enum Depth {
                 c.draw(s.image, in: CGRect(x: 0, y: 0, width: w, height: h))
             }
             views.append(View(s: s, map: m, rgb: rgb, aspect: Double(h) / Double(w), yaw: (s.pan - mid) * .pi / 180))
+            save(s, m)
         }
         guard !views.isEmpty else { throw Failure(errorDescription: "the depth model gave nothing back.") }
 
@@ -2743,38 +2794,62 @@ enum Depth {
             guard u > 0.03, u < 0.97, y > 0.03, y < 0.97 else { return nil }
             return (u, y)
         }
-        // Match each view's scale to the one before it, outwards from the middle.
-        func fit(_ k: Int, to j: Int) {
-            var ds: [Double] = [], ts: [Double] = []
-            let m = views[k].map
-            for gy in stride(from: 0.04, to: 0.96, by: 0.02) {
-                for gx in stride(from: 0.02, to: 0.98, by: 0.02) {
-                    guard let d = m.at(gx, gy), let p = project(views[j], ray(views[k], gx, gy)),
-                          let dj = views[j].map.at(p.0, p.1) else { continue }
-                    ds.append(Double(d)); ts.append(Double(views[j].a * dj + views[j].b))
+        // Each view's nearness is only relative, so each view gets a scale and offset (a, b)
+        // that make overlapping views agree, solved for all views at once: matching one
+        // neighbour at a time lets the errors pile up from view to view. A point's depth
+        // straight ahead differs between two views turned apart (by `f`, the cosine-like
+        // factor), and that difference is also what settles each view's offset.
+        struct Pair { let k: Int, j: Int; var dk: [Double] = [], dj: [Double] = [], f: [Double] = [] }
+        var pairs: [Pair] = []
+        for k in views.indices {
+            for j in (k + 1)..<min(views.count, k + 3) {
+                var p = Pair(k: k, j: j)
+                for gy in stride(from: 0.04, to: 0.96, by: 0.02) {
+                    for gx in stride(from: 0.02, to: 0.98, by: 0.01) {
+                        let r = ray(views[k], gx, gy)
+                        guard let d = views[k].map.at(gx, gy), let q = project(views[j], r),
+                              let dj = views[j].map.at(q.0, q.1) else { continue }
+                        // How far ahead of view j a point 1 ahead of view k is.
+                        let cj = cos(views[j].yaw), sj = sin(views[j].yaw)
+                        p.dk.append(Double(d)); p.dj.append(Double(dj)); p.f.append(r.x * sj - r.z * cj)
+                    }
+                }
+                if p.dk.count >= 100 { pairs.append(p) }
+            }
+        }
+        let n = views.count, A0 = 1.833, B0 = 0.167
+        let c0 = views.indices.min { abs(views[$0].s.pan - mid) < abs(views[$1].s.pan - mid) }!
+        var keep = pairs.map { [Bool](repeating: true, count: $0.dk.count) }
+        for _ in 0..<3 {
+            var M = [Double](repeating: 0, count: 4 * n * n), r = [Double](repeating: 0, count: 2 * n)
+            func add(_ idx: [Int], _ c: [Double], _ y: Double, _ w: Double) {
+                for (p, ip) in idx.enumerated() {
+                    r[ip] += w * c[p] * y
+                    for (q, iq) in idx.enumerated() { M[ip * 2 * n + iq] += w * c[p] * c[q] }
                 }
             }
-            func ls(_ keep: [Bool]) -> (Double, Double, Double)? {
-                var n = 0.0, sd = 0.0, st = 0.0, sdd = 0.0, sdt = 0.0
-                for i in ds.indices where keep[i] { n += 1; sd += ds[i]; st += ts[i]; sdd += ds[i] * ds[i]; sdt += ds[i] * ts[i] }
-                guard n >= 100 else { return nil }
-                let vd = sdd / n - (sd / n) * (sd / n)
-                guard vd > 1e-5 else { return nil }
-                let a = (sdt / n - sd / n * st / n) / vd, b = st / n - a * sd / n
-                var e = 0.0
-                for i in ds.indices where keep[i] { let r = ts[i] - (a * ds[i] + b); e += r * r }
-                return (a, b, (e / n).squareRoot())
+            for (pi, p) in pairs.enumerated() {
+                let used = Double(keep[pi].filter { $0 }.count)
+                guard used > 0 else { continue }
+                for i in p.dk.indices where keep[pi][i] {   // each pair counts the same
+                    add([2 * p.k, 2 * p.k + 1, 2 * p.j, 2 * p.j + 1], [p.dk[i], 1, -p.f[i] * p.dj[i], -p.f[i]], 0, 1 / used)
+                }
             }
-            var keep = [Bool](repeating: true, count: ds.count)
-            guard var f = ls(keep) else { views[k].a = views[j].a; views[k].b = views[j].b; return }
-            for i in ds.indices { keep[i] = abs(ts[i] - (f.0 * ds[i] + f.1)) < 2.5 * f.2 }
-            f = ls(keep) ?? f
-            if f.0 > 0.1 { views[k].a = Float(f.0); views[k].b = Float(f.1) }
-            else { views[k].a = views[j].a; views[k].b = views[j].b }
+            // The overall size can't be told: pin the middle view's scale. Pull everything
+            // gently towards the usual values, so a view that overlaps little can't run off.
+            for k in 0..<n {
+                add([2 * k], [1], A0, k == c0 ? 100 : 0.01); add([2 * k + 1], [1], B0, 0.01)
+            }
+            guard let x = solve(M, r, 2 * n) else { break }
+            for k in 0..<n where x[2 * k] > 0.05 { views[k].a = Float(x[2 * k]); views[k].b = Float(x[2 * k + 1]) }
+            // Drop the worst matches (someone moving, reflections) and solve again.
+            for (pi, p) in pairs.enumerated() {
+                let (vk, vj) = (views[p.k], views[p.j])
+                let e = p.dk.indices.map { Double(vk.a) * p.dk[$0] + Double(vk.b) - p.f[$0] * (Double(vj.a) * p.dj[$0] + Double(vj.b)) }
+                let sd = (e.map { $0 * $0 }.reduce(0, +) / Double(max(1, e.count))).squareRoot()
+                keep[pi] = e.map { abs($0) <= 2.5 * sd }
+            }
         }
-        let c0 = views.indices.min { abs(views[$0].s.pan - mid) < abs(views[$1].s.pan - mid) }!
-        if c0 + 1 < views.count { for k in (c0 + 1)..<views.count { fit(k, to: k - 1) } }
-        if c0 > 0 { for k in stride(from: c0 - 1, through: 0, by: -1) { fit(k, to: k + 1) } }
 
         // Which view looked most directly at a direction (by pan).
         let pans = views.map(\.s.pan)
@@ -2835,10 +2910,11 @@ struct RoomMap: View {
     var onPoint: ((_ pan: Double, _ tilt: Double) -> Void)?
     /// Where things go: degrees of pan across, each view as wide as the frame sees.
     struct Layout {
-        let fov: Double, lo: Double, hi: Double, aspect: Double, k: Double, x0: Double, top: Double
+        let fov: Double, lo: Double, hi: Double, aspect: Double, k: Double, x0: Double, top: Double, half: Double
         init?(_ stops: [ScanStop], _ size: CGSize) {
             guard let first = stops.first, let last = stops.last else { return nil }
-            fov = 2 * atan(Lens.halfWidth) * 180 / .pi
+            half = first.half
+            fov = 2 * atan(first.half) * 180 / .pi
             lo = first.pan - fov / 2; hi = last.pan + fov / 2
             aspect = Double(first.image.height) / Double(first.image.width)
             k = min(size.width / (hi - lo), size.height / (fov * aspect))   // points per degree
@@ -2847,7 +2923,7 @@ struct RoomMap: View {
         /// The pan and tilt that look at a point of the map.
         func aim(_ p: CGPoint, tilt0: Double) -> (Double, Double) {
             let v = (p.y - top) / (fov * aspect * k)
-            return (lo + (p.x - x0) / k, tilt0 - atan((v - 0.5) * 2 * Lens.halfWidth * aspect) * 180 / .pi)
+            return (lo + (p.x - x0) / k, tilt0 - atan((v - 0.5) * 2 * half * aspect) * 180 / .pi)
         }
     }
     var body: some View {
