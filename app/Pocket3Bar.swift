@@ -587,6 +587,50 @@ final class Model: ObservableObject {
         debugLog("turned away")
     }
 
+    /// Where you are in the room, live, while its 3D view is open. Your face's size gives
+    /// the distance (a face is about 15 cm across), the gimbal and the face's spot in the
+    /// picture the direction. Rough: ±20%.
+    private var locateTimer: Timer?
+    func locating(_ on: Bool) {
+        guard on != (locateTimer != nil) else { return }
+        tracker.locate(on)
+        if on {
+            let t = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in Task { @MainActor in await self?.locateTick() } }
+            RunLoop.main.add(t, forMode: .common)
+            locateTimer = t
+        } else {
+            locateTimer?.invalidate(); locateTimer = nil
+            room.aim = nil; room.person = nil; room.personNote = nil
+        }
+    }
+    private var locateLog = 0.0
+    private func locateTick() async {
+        guard let c = room.cloud, !room.scanning else { room.aim = nil; room.person = nil; return }
+        await run(nil)   // where the gimbal is now
+        guard let s = state, room.cloud?.id == c.id else { return }
+        let T = Lens.picture(portrait: tracker.portraitVideo).x, sign = tracker.panDirection
+        let ahead = c.direction(pan: s.pan, tilt: s.tilt, zoom: s.zoom, half: T)
+        room.aim = ahead * c.reach(ahead)
+        guard let f = face, f.width > 0.01 else { room.person = nil; room.personNote = nil; return }
+        let d = c.direction(pan: s.pan, tilt: s.tilt, zoom: s.zoom, half: T, u: f.midX, v: f.midY, sign: sign)
+        // The face's width as an angle (its tangent): 2T across the picture at 1×.
+        let dist = Float(0.15 / (f.width * 2 * T / max(1, s.zoom)))
+        let r = min(dist, c.reach(d) - 0.15)
+        let p = d * r
+        // Gently: a face box breathes a little from look to look.
+        room.person = room.person.map { $0 + (p - $0) * 0.5 } ?? p
+        let floorY = c.bottom < 0 ? c.bottom : -1.2
+        let high = (room.person!.y - floorY)
+        room.personNote = String(format: "You: about %.1f m from the camera, your face %.1f m above the floor%@.",
+                                 simd_length(room.person!), high, high > 1.45 ? " (standing)" : high > 0.9 ? " (sitting)" : "")
+        let now = CACurrentMediaTime()
+        if now - locateLog > 5 {
+            locateLog = now
+            debugLog(String(format: "room 3D: you at (%.2f, %.2f, %.2f), %.2f m away (face %.3f wide, wall at %.2f m), camera at pan %.0f° tilt %.0f°",
+                            p.x, p.y, p.z, r, f.width, c.reach(d), s.pan, s.tilt))
+        }
+    }
+
     /// Why a room scan stopped early: the Cancel button, Turn away, or pointing the camera.
     enum ScanStopReason { case cancel, away, manual }
     var scanStop: ScanStopReason?
@@ -1006,7 +1050,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     /// Restart the camera if the preview or tracking still wants it.
     private func restartIfWanted(reattach: Bool, why: String) {
-        guard wantPreview || wantTracking || inCall || debugOn || horizonDone != nil || keepOpen else { return }
+        guard wantPreview || wantTracking || inCall || debugOn || horizonDone != nil || keepOpen || locateOn else { return }
         debugLog("restarting camera: \(why)")
         start(reattach: reattach) { [weak self] err in self?.onProblem?(err) }
     }
@@ -1047,7 +1091,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         queue.async {
             if !self.wantTracking { self.glideStop(); self.face = nil; self.eyes = nil }
             if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && !self.inCall && !self.debugOn
-                && self.horizonDone == nil && !self.keepOpen && self.grabDone == nil && self.session.isRunning {
+                && self.horizonDone == nil && !self.keepOpen && !self.locateOn && self.grabDone == nil && self.session.isRunning {
                 self.session.stopRunning()
                 debugLog("session stopped")
             }
@@ -1074,6 +1118,16 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     // "Scan the room": the camera stays on between looks, and each look takes one whole frame.
     private var keepOpen = false, grabDone: ((CGImage?, [Edge]) -> Void)?, grabToken = 0
+    /// The room's 3D view is open: look for a face a few times a second (no following), so
+    /// the view can show where you are.
+    private var locateOn = false
+    func locate(_ on: Bool) {
+        queue.async {
+            guard self.locateOn != on else { return }
+            self.locateOn = on
+            if on { self.start { _ in } } else { self.stopIfUnused() }
+        }
+    }
     func keepOpen(_ on: Bool) {
         queue.async {
             self.keepOpen = on
@@ -1274,12 +1328,13 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
 
         if gestures || debugOn { lookForPalm(pic, now) }
-        guard wantTracking || debugOn else { return }
+        guard wantTracking || debugOn || locateOn else { return }
 
         // Vision is the costly part. About 12 looks a second is plenty: the gimbal eases
-        // between speeds anyway, and it leaves the Mac (and its fans) alone.
+        // between speeds anyway, and it leaves the Mac (and its fans) alone. Only showing
+        // where you are in the room: 4 a second.
         let dt = now - lastLook
-        guard dt >= 0.08 else { return }
+        guard dt >= (wantTracking || debugOn ? 0.08 : 0.25) else { return }
         lastLook = now
 
         let t0 = CACurrentMediaTime()
@@ -2697,6 +2752,7 @@ struct RoomCloud {
     var edgeXYZ: [Float] = [], edgeRGB: [Float] = []
     var note = ""
     var floor: Float = 0   // how far below the camera the floor is (metres), 0 if not seen
+    var mid: Double = 0    // the pan that is straight ahead (-z) in the room's coordinates
     var viewTilt: [Float] = []   // per view: how far up it looked (degrees)
     /// The roof: flat planes running along one of the box's axes. Along the other axis `t`, each
     /// is y = h + k·t, and the roof is the lowest of them (one slope, or two meeting at a ridge).
@@ -2760,12 +2816,59 @@ struct RoomCloud {
     }
 }
 
+extension RoomCloud {
+    /// The way the camera looks at (pan, tilt), through the spot (u, v) of its 16:9 picture
+    /// (0–1, top-left origin), in the room's coordinates: the camera is at 0, y is up.
+    func direction(pan: Double, tilt: Double, zoom: Double, half T: Double, u: Double = 0.5, v: Double = 0.5,
+                   sign: Double = 1) -> SIMD3<Float> {
+        let z = max(1, zoom)
+        let x = (u - 0.5) * 2 * T / z * sign, up = -(v - 0.5) * 2 * T * 9 / 16 / z
+        let yaw = (pan - mid) * .pi / 180, pitch = tilt * .pi / 180
+        let cp = cos(pitch), sp = sin(pitch), c = cos(yaw), s = sin(yaw)
+        let y1 = up * cp + sp, z1 = up * sp - cp
+        return simd_normalize(SIMD3<Float>(Float(x * c - z1 * s), Float(y1), Float(x * s + z1 * c)))
+    }
+    /// How far a line from the camera goes (along the unit direction d) before it meets the
+    /// floor, a wall or the roof. 8 m if nothing.
+    func reach(_ d: SIMD3<Float>) -> Float {
+        var t: Float = 8
+        if d.y < -1e-3, bottom < 0 { t = min(t, bottom / d.y) }
+        let n = outline.count
+        if n >= 3 {
+            for i in 0..<n {
+                let a = outline[i], b = outline[(i + 1) % n], e = b - a
+                let den = d.x * e.y - d.z * e.x
+                guard abs(den) > 1e-6 else { continue }
+                // camera + t·d = a + w·e, in (x, z)
+                let tt = (a.x * e.y - a.y * e.x) / den, w = (a.x * d.z - a.y * d.x) / den
+                if tt > 0, w >= 0, w <= 1 { t = min(t, tt) }
+            }
+        }
+        if d.y > 1e-3 {
+            // The roof slopes: a few steps settle where the line meets it.
+            var tr: Float = 8
+            for _ in 0..<4 {
+                let p = d * tr
+                let h = roof.map { max(0.3, $0.y(p.x, p.z)) } ?? (top > 0 ? top : 2)
+                tr = h / d.y
+            }
+            t = min(t, tr)
+        }
+        return max(0.1, t)
+    }
+}
+
 final class Room: ObservableObject {
     @Published var stops: [ScanStop] = Depth.loadLast()
     @Published var cloud: RoomCloud?
     @Published var status: String?
     @Published var busy = false
     @Published var scanning = false
+    // Live, while the 3D view is open: where the camera points (the spot it looks at) and
+    // where the person it sees is (from the size of their face), in the room's coordinates.
+    @Published var aim: SIMD3<Float>?
+    @Published var person: SIMD3<Float>?
+    @Published var personNote: String?
     @Published var show3D = false
     @Published var showCeiling = false
 }
@@ -3258,6 +3361,7 @@ enum Depth {
         }
         progress("Joining the pictures into one cloud of points…")
         var out = RoomCloud()
+        out.mid = mid
         var plan: [(Float, Float, Int)] = []   // seen from above, wall height only: for checking
         var wallish: [Bool] = []   // per point: above the camera and not a person, so most likely wall
         out.note = views.map { String(format: "%.0f/%.0f°: ×%.2f", $0.s.pan, $0.s.tilt, 1 / $0.k) }.joined(separator: ", ")
@@ -4032,7 +4136,8 @@ struct RoomMap: View {
 struct Room3D: NSViewRepresentable {
     let cloud: RoomCloud
     var showCeiling = false
-    final class Coordinator { var id: UUID?; var ceiling: SCNNode? }
+    var aim: SIMD3<Float>? = nil, person: SIMD3<Float>? = nil
+    final class Coordinator { var id: UUID?; var ceiling: SCNNode?; var marks: SCNNode? }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> SCNView {
         let v = SCNView()
@@ -4044,6 +4149,8 @@ struct Room3D: NSViewRepresentable {
     }
     func updateNSView(_ v: SCNView, context: Context) {
         context.coordinator.ceiling?.isHidden = !showCeiling
+        // Every update, after the room is (re)built: the live marks.
+        defer { Room3D.mark(context.coordinator.marks, aim: aim, person: person, floorY: cloud.bottom < 0 ? cloud.bottom : -1.2) }
         guard context.coordinator.id != cloud.id else { return }
         context.coordinator.id = cloud.id
         let scene = SCNScene()
@@ -4069,6 +4176,9 @@ struct Room3D: NSViewRepresentable {
         dot.geometry?.firstMaterial?.diffuse.contents = NSColor.systemRed
         dot.geometry?.firstMaterial?.lightingModel = .constant
         scene.rootNode.addChildNode(dot)
+        let marks = SCNNode()
+        scene.rootNode.addChildNode(marks)
+        context.coordinator.marks = marks
         // Start above and behind the camera, looking at the middle of the room.
         var c = SIMD3<Float>(0, 0, 0)
         let n = max(1, cloud.count)
@@ -4104,6 +4214,40 @@ struct Room3D: NSViewRepresentable {
         v.defaultCameraController.target = SCNVector3(c.x, c.y, c.z)
         v.defaultCameraController.interactionMode = .orbitTurntable
     }
+    /// Live marks: a cyan line from the camera to the spot it points at, and a green dot for
+    /// the person it sees, on a pin down to a ring on the floor (so how high it is reads).
+    static func mark(_ node: SCNNode?, aim: SIMD3<Float>?, person: SIMD3<Float>?, floorY: Float) {
+        guard let node else { return }
+        node.childNodes.forEach { $0.removeFromParentNode() }
+        func mat(_ c: NSColor) -> SCNMaterial {
+            let m = SCNMaterial(); m.lightingModel = .constant; m.diffuse.contents = c; return m
+        }
+        func rod(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ r: CGFloat, _ c: NSColor) -> SCNNode {
+            let len = simd_distance(a, b)
+            let g = SCNCylinder(radius: r, height: CGFloat(len)); g.materials = [mat(c)]
+            let n = SCNNode(geometry: g)
+            n.simdPosition = (a + b) / 2
+            if len > 1e-4 { n.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: (b - a) / len) }
+            return n
+        }
+        func ball(_ p: SIMD3<Float>, _ r: CGFloat, _ c: NSColor) -> SCNNode {
+            let g = SCNSphere(radius: r); g.materials = [mat(c)]
+            let n = SCNNode(geometry: g); n.simdPosition = p; return n
+        }
+        if let a = aim {
+            node.addChildNode(rod(.zero, a, 0.012, .systemTeal))
+            node.addChildNode(ball(a, 0.05, .systemTeal))
+        }
+        if let p = person {
+            node.addChildNode(ball(p, 0.11, .systemGreen))
+            let foot = SIMD3(p.x, floorY, p.z)
+            node.addChildNode(rod(p, foot, 0.01, NSColor.systemGreen.withAlphaComponent(0.7)))
+            let ring = SCNTube(innerRadius: 0.16, outerRadius: 0.2, height: 0.01); ring.materials = [mat(.systemGreen)]
+            let r = SCNNode(geometry: ring); r.simdPosition = foot + SIMD3(0, 0.01, 0)
+            node.addChildNode(r)
+        }
+    }
+
     /// The room's walls and floor as plain surfaces just behind the points, so what the camera
     /// couldn't see (behind a person, under the desk) is still wall. Each faces into the room
     /// only: from outside you look straight through it.
@@ -4180,8 +4324,21 @@ struct RoomView: View {
             ZStack {
                 Color.black
                 if room.show3D {
-                    if let c = room.cloud { Room3D(cloud: c, showCeiling: room.showCeiling) }
-                    else { Text("Scan the room, then Build 3D.").foregroundStyle(.white.opacity(0.7)) }
+                    if let c = room.cloud {
+                        Room3D(cloud: c, showCeiling: room.showCeiling, aim: room.aim, person: room.person)
+                            .onAppear { m.locating(true) }
+                            .onDisappear { m.locating(false) }
+                            .overlay(alignment: .bottomLeading) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    if let n = room.personNote { Text(n).foregroundStyle(Color.green) }
+                                    Text("Red: the camera. Cyan: where it points. Green: you, from your face's size (roughly).")
+                                        .foregroundStyle(.white.opacity(0.6))
+                                }
+                                .font(.system(size: 11)).padding(8)
+                                .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6)).padding(8)
+                                .allowsHitTesting(false)
+                            }
+                    } else { Text("Scan the room, then Build 3D.").foregroundStyle(.white.opacity(0.7)) }
                 } else if room.stops.isEmpty {
                     Text("Nothing scanned yet.").foregroundStyle(.white.opacity(0.7))
                 } else {
@@ -4326,6 +4483,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ n: Notification) {
+        if let w = n.object as? NSWindow, w === roomWindow {
+            // Made afresh next time, so its 3D view starts (and stops) looking for you again.
+            MainActor.assumeIsolated { model.locating(false) }
+            roomWindow = nil
+            return
+        }
         guard let w = n.object as? NSWindow, w === debugWindow else { return }
         MainActor.assumeIsolated { model.tracker.setDebug(false, nil) }
         debugWindow = nil
@@ -4361,6 +4524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
             w.title = "Room"
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.contentView = NSHostingView(rootView: RoomView(room: model.room, m: model))
             w.center()
             roomWindow = w
