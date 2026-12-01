@@ -39,18 +39,40 @@ static const char *open_dev(void) {
     return dev ? NULL : "no device interface";
 }
 
+// Parse a whole word as a number in [lo, hi]; -1 if it isn't one.
+static long number(const char *s, int base, long lo, long hi) {
+    char *end;
+    long v = strtol(s, &end, base);
+    return (*s && !*end && v >= lo && v <= hi) ? v : -1;
+}
+
+// Decode hex into buf (at most cap bytes); -1 if it's odd-length, too long or not hex.
+static long hexbytes(const char *s, unsigned char *buf, size_t cap) {
+    size_t len = strlen(s);
+    if (len == 0 || len % 2 || len / 2 > cap) return -1;
+    for (size_t i = 0; i < len; i++) if (!strchr("0123456789abcdefABCDEF", s[i])) return -1;
+    for (size_t i = 0; i < len / 2; i++) sscanf(s + 2 * i, "%2hhx", &buf[i]);
+    return (long)(len / 2);
+}
+
 // Run one request given as words (get/set ...); print the reply line. Returns 0 on success.
 static int request(int argc, char **argv) {
     IOUSBDevRequest r; unsigned char buf[64] = {0};
+    long req, ent, sel, n;
     if (argc == 5 && !strcmp(argv[0], "get")) {
-        r.bmRequestType = 0xA1; r.bRequest = strtol(argv[1], 0, 16);
-        r.wValue = atoi(argv[3]) << 8; r.wIndex = atoi(argv[2]) << 8; r.wLength = atoi(argv[4]);
+        if ((req = number(argv[1], 16, 0x80, 0xff)) < 0 || (ent = number(argv[2], 10, 0, 255)) < 0 ||
+            (sel = number(argv[3], 10, 0, 255)) < 0 || (n = number(argv[4], 10, 1, sizeof buf)) < 0) {
+            printf("ERR bad args\n"); return 1;
+        }
+        r.bmRequestType = 0xA1; r.bRequest = req;
     } else if (argc == 4 && !strcmp(argv[0], "set")) {
-        size_t n = strlen(argv[3]) / 2;
-        for (size_t i = 0; i < n; i++) sscanf(argv[3] + 2 * i, "%2hhx", &buf[i]);
-        r.bmRequestType = 0x21; r.bRequest = 0x01;
-        r.wValue = atoi(argv[2]) << 8; r.wIndex = atoi(argv[1]) << 8; r.wLength = n;
+        if ((ent = number(argv[1], 10, 0, 255)) < 0 || (sel = number(argv[2], 10, 0, 255)) < 0 ||
+            (n = hexbytes(argv[3], buf, sizeof buf)) < 0) {
+            printf("ERR bad args\n"); return 1;
+        }
+        r.bmRequestType = 0x21; r.bRequest = 0x01;   // SET_CUR
     } else { printf("ERR bad args\n"); return 1; }
+    r.wValue = sel << 8; r.wIndex = ent << 8; r.wLength = n;
     const char *why = open_dev();
     if (why) { printf("ERR %s\n", why); return 2; }
     r.pData = buf;
@@ -68,6 +90,12 @@ static int request(int argc, char **argv) {
 static int serve(void) {
     char line[512];
     while (fgets(line, sizeof line, stdin)) {
+        if (!strchr(line, '\n') && !feof(stdin)) {   // too long: skip the rest, reply once
+            int c;
+            while ((c = getchar()) != '\n' && c != EOF) {}
+            printf("ERR bad args\n"); fflush(stdout);
+            continue;
+        }
         char *words[8]; int n = 0;
         for (char *w = strtok(line, " \t\r\n"); w && n < 8; w = strtok(NULL, " \t\r\n")) words[n++] = w;
         if (n) request(n, words);
