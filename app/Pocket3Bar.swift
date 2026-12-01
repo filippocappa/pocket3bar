@@ -115,6 +115,12 @@ final class Model: ObservableObject {
     private var thumbVersions: [Int: Int] = [:]
     @Published var eyes: CGPoint?          // between the eyes, normalized, top-left origin
     var bodyTop: CGPoint?                  // top of an upper body when no face is seen (same space)
+    @Published var groupBox: CGRect?       // Frame everyone: the box round everyone in the shot
+    @Published var groupCount = 0
+    /// Follow me frames everyone when two or more people are in view.
+    @Published var frameEveryone = UserDefaults.standard.object(forKey: "frameEveryone") as? Bool ?? true {
+        didSet { tracker.frameAll = frameEveryone; UserDefaults.standard.set(frameEveryone, forKey: "frameEveryone") }
+    }
     @Published var zoomDraft: Double?      // while dragging the zoom slider
     @Published var rollDraft: Double?
     /// Tilt horizon snaps to 0 only on the way back: these remember where the drag was.
@@ -402,6 +408,7 @@ final class Model: ObservableObject {
         tracker.model = self
         tracker.pace = pace
         tracker.eyeLine = eyeLine
+        tracker.frameAll = frameEveryone
         tracker.gestures = gesturesOn
         tracker.onPalm = { [weak self] in Task { @MainActor in self?.onGesture?() } }
         _ = tracker.previewLayer
@@ -995,6 +1002,7 @@ struct TrackDebug {
     var faces: [(CGRect, Float)] = []
     var face: CGRect?, eyes: CGPoint?
     var bodies: [CGRect] = [], body: CGPoint?
+    var group: CGRect?, groupCount = 0   // Frame everyone: the box round everyone it's framing
     var hands: [(joints: [CGPoint?], note: String, ok: Bool)] = []
     var palmHeld = 0.0, palmNeeded = 1.0, gestures = false
     var aim = CGPoint(x: 0.5, y: 0.38), dead = CGRect.zero
@@ -1113,6 +1121,12 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var lastSpot: (off: Double, offY: Double, at: Double, cam: Double, camY: Double, face: Bool)?
     private var heading = false   // the current search follows where you were heading
     private var lastAim = CGPoint(x: 0.5, y: 0.38), lastVpan = 0.0, sent = (pan: 0.0, tilt: 0.0)
+    // Frame everyone (Settings): with two or more people about as near as you, aim at the
+    // middle of the group and zoom out until everyone's in, then back in once you're alone.
+    var frameAll = true
+    private var groupSince: Double?, groupSeen = 0.0, groupOn = false
+    private var groupAim: CGPoint?, groupBox: CGRect?, groupCount = 0
+    private var groupBase: Double?, groupTarget: Double?, lastGroupZoom = 0.0
     private let EASE = 0.12   // s: how quickly the gimbal changes speed for the tracker
     // Debug window: everything it found, about 12 times a second. Costs nothing when closed.
     var debugOn = false
@@ -1135,7 +1149,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var onProblem: ((String?) -> Void)?    // nil = video is flowing
 
     // shared with the capture queue
-    var mode: TrackMode = .off
+    var mode: TrackMode = .off {
+        didSet { if mode != .on { queue.async { if self.groupOn || self.groupSince != nil { self.endGroup(zoomBack: false) } } } }
+    }
     /// Portrait video from the Pocket 3 (its screen turned vertical), for click to point.
     private(set) var portraitVideo = true
     /// +1 if pan+ moves the picture's content left (turns right), -1 if it turned out flipped.
@@ -1527,6 +1543,8 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             face = nil; eyes = nil
         }
 
+        let groupFresh = updateGroup(found, now)
+
         // No face for a moment (looking away, or in profile): look for an upper body instead,
         // a few times a second, and pan with it. Tilt stays put: a body says little about
         // where the eyes are.
@@ -1559,7 +1577,12 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
         var state: String
         if mode == .on {
-            if let e = eyes {
+            groupZoom(now)
+            if groupOn, let g = groupAim {
+                search = nil
+                step(now, aim: g, face: true, fresh: groupFresh)
+                state = groupFresh ? "Framing everyone (\(groupCount) people)" : "Framing everyone: someone looked away, holding"
+            } else if let e = eyes {
                 search = nil
                 checkDirection(now); step(now, aim: e, face: true, fresh: seen != nil)
                 state = seen != nil ? "Following your face" : "Face missed for a moment: keeping on"
@@ -1618,19 +1641,92 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         if now - lastUI > 0.1 {
             lastUI = now
             let f = face, e = eyes, m = mode, bt = body, b = bt != nil
+            let gb = groupOn ? groupBox : nil, gn = groupOn ? groupCount : 0
             DispatchQueue.main.async {
                 guard let model = self.model else { return }
                 model.face = f
                 model.eyes = e
                 model.bodyTop = bt
+                if model.groupBox != gb { model.groupBox = gb }
+                if model.groupCount != gn { model.groupCount = gn }
                 if m == .on {
-                    model.trackStatus = f != nil ? "Following your eyes." : b ? "Following you (face turned away)." : "No one in view. Holding position."
+                    model.trackStatus = gn > 0 ? "Framing everyone (\(gn) people)." : f != nil ? "Following your eyes."
+                        : b ? "Following you (face turned away)." : "No one in view. Holding position."
                 }
             }
         }
     }
 
     private func center(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
+
+    /// Frame everyone: are two or more people in view, about as near as the nearest (a face
+    /// less than half as wide is someone across the room, or a photo on the wall)? Seen for a
+    /// second before the camera frames them all; gone for 4 s before it goes back to you.
+    /// Returns whether this look saw the group.
+    private func updateGroup(_ found: [(CGRect, CGPoint)], _ now: Double) -> Bool {
+        guard frameAll, mode == .on else {
+            if groupOn || groupSince != nil { endGroup(zoomBack: false) }
+            return false
+        }
+        let big = found.map { $0.0.width }.max() ?? 0
+        let near = found.filter { $0.0.width >= big * 0.5 && $0.0.width > 0.025 }
+        if near.count >= 2 {
+            groupSeen = now
+            let since = groupSince ?? now
+            groupSince = since
+            if !groupOn, now - since >= 1 {
+                groupOn = true
+                if groupBase == nil { groupBase = zoom }
+                debugLog(String(format: "Follow me: %d people in view, framing everyone (zoom %.1f×)", near.count, zoom))
+            }
+            if groupOn {
+                let box = near.dropFirst().reduce(near[0].0) { $0.union($1.0) }
+                let eyeY = near.reduce(0.0) { $0 + Double($1.1.y) } / Double(near.count)
+                groupBox = box
+                groupAim = CGPoint(x: Double(box.midX), y: eyeY)
+                groupCount = near.count
+                // Too wide, or someone at the edge: zoom out until the group is a bit over
+                // half the picture. Narrow again (someone left): back in, no further than
+                // where you had it.
+                let w = Double(box.width), margin = min(Double(box.minX), 1 - Double(box.maxX))
+                let fit = zoom * 0.55 / max(w, 0.05)
+                if groupTarget == nil {
+                    if w > 0.72 || margin < 0.05 { groupTarget = max(1, fit) }
+                    else if w < 0.4, let base = groupBase, zoom < base - 0.05 { groupTarget = min(base, fit) }
+                }
+            }
+            return groupOn
+        }
+        if groupSince != nil, now - groupSeen > (groupOn ? 4 : 1.5) {
+            if groupOn { debugLog("Follow me: back to just you") }
+            endGroup(zoomBack: true)
+        }
+        return false
+    }
+
+    private func endGroup(zoomBack: Bool) {
+        groupSince = nil; groupOn = false
+        groupAim = nil; groupBox = nil; groupCount = 0
+        // Back to the zoom you had before, gently (groupZoom), or leave it be.
+        groupTarget = zoomBack ? groupBase : nil
+        if !zoomBack { groupBase = nil }
+    }
+
+    /// Ease the zoom towards where Frame everyone wants it: 0.05× every 0.15 s (about 0.3×
+    /// a second), smooth enough not to be noticed on a call.
+    private func groupZoom(_ now: Double) {
+        guard let t = groupTarget, now - lastGroupZoom >= 0.15 else { return }
+        let d = t - zoom
+        if abs(d) < 0.015 {
+            groupTarget = nil
+            if !groupOn { groupBase = nil }
+            return
+        }
+        lastGroupZoom = now
+        let next = ((zoom + max(-0.05, min(0.05, d))) * 100).rounded() / 100
+        zoom = next
+        API.send("api/zoom", ["zoom": next, "light": true])
+    }
 
     /// Four looks a second (each takes 5–30 ms) for an open hand, clear of the face, held still
     /// for 1.5 s. A wave moves, so saying
@@ -1892,6 +1988,8 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         dbg.face = face
         dbg.eyes = eyes
         dbg.body = body
+        dbg.group = groupOn ? groupBox : nil
+        dbg.groupCount = groupOn ? groupCount : 0
         dbg.aim = CGPoint(x: 0.5, y: EYE_Y)
         dbg.dead = CGRect(x: 0.45, y: EYE_Y - 0.065, width: 0.1, height: 0.13)
         let aim = eyes ?? body
@@ -2138,7 +2236,11 @@ struct PanelView: View {
             Color.black
             Preview(layer: m.tracker.previewLayer)
             GeometryReader { g in
-                if m.trackMode == .on {
+                if m.trackMode == .on, let gb = m.groupBox {
+                    RoundedRectangle(cornerRadius: 8).stroke(Color.mint.opacity(0.8), style: StrokeStyle(lineWidth: 1.5, dash: [6, 3]))
+                        .frame(width: gb.width * g.size.width + 12, height: gb.height * g.size.height + 12)
+                        .offset(x: gb.minX * g.size.width - 6, y: gb.minY * g.size.height - 6)
+                } else if m.trackMode == .on {
                     if let f = m.face {
                         RoundedRectangle(cornerRadius: 6).stroke(Color.green.opacity(0.75), lineWidth: 1.5)
                             .frame(width: f.width * g.size.width, height: f.height * g.size.height)
@@ -2167,7 +2269,7 @@ struct PanelView: View {
 
     var chipText: String {
         switch m.framing {
-        case .follow: return m.face != nil ? "Following you" : "Looking for you"
+        case .follow: return m.groupCount > 0 ? "Framing \(m.groupCount) people" : m.face != nil ? "Following you" : "Looking for you"
         case .hold: return "Holding the shot"
         case .free: return "Moving freely"
         }
@@ -2592,6 +2694,11 @@ struct SettingsPage: View {
                     ends("Eye line", $m.eyeLine, 0.33...0.50, "Higher", "Middle",
                          "Where Follow me keeps your eyes in the picture. Higher is the classic portrait look; towards the middle is easier to stay in.",
                          step: 0.01)
+                    Divider()
+                    toggle("Frame everyone", $m.frameEveryone)
+                    Text("With two or more people in view, Follow me aims at the middle of the group and zooms out until everyone's in; back to just you once they've gone.")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             card {
@@ -3008,6 +3115,12 @@ struct DebugView: View {
         }
         if let f = d.face {
             c.stroke(Path(roundedRect: R(f), cornerRadius: 4), with: .color(.green), lineWidth: 2.5)
+        }
+        if let g = d.group {
+            let gr = R(g).insetBy(dx: -6, dy: -6)
+            c.stroke(Path(roundedRect: gr, cornerRadius: 6), with: .color(.mint), style: StrokeStyle(lineWidth: 2, dash: [8, 4]))
+            c.draw(Text("everyone (\(d.groupCount))").font(.system(size: 10, weight: .semibold)).foregroundStyle(.mint),
+                   at: CGPoint(x: gr.minX, y: gr.minY - 2), anchor: .bottomLeading)
         }
         // Bodies (used when the face is turned away).
         for b in d.bodies {

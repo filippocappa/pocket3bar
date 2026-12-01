@@ -487,6 +487,8 @@ def handle(path, body):
         z = clamp(float(body["zoom"]), *gimbal.ranges["zoom"])
         gimbal.lens_moved("zoom")
         set_zoom(z)
+        if body.get("light"):   # Follow me easing the zoom several times a second: no state read back
+            return {"ok": True}
     elif path == "/api/roll":
         gimbal.ensure()
         r = clamp(int(body["roll"]), *gimbal.ranges["roll"])

@@ -147,6 +147,10 @@ class GimbalTest(CameraTest):
 
 
 class LensAndPresetTest(CameraTest):
+    def test_light_zoom_skips_the_state(self):
+        self.assertEqual(server.handle("/api/zoom", {"zoom": 2.5, "light": True}), {"ok": True})
+        self.assertEqual(server.zoom_now(), 2.5)
+
     def test_zoom_and_roll_are_clamped(self):
         self.assertEqual(server.handle("/api/zoom", {"zoom": 9})["zoom"], 4.0)
         self.assertEqual(server.handle("/api/zoom", {"zoom": 2.5})["zoom"], 2.5)
