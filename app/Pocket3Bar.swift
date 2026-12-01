@@ -180,7 +180,31 @@ final class Model: ObservableObject {
             tracker.watchCall(gesturesOn && cameraWasBusy)
         }
     }
-    var onGesture: (() -> Void)?
+    var onGesture: ((String) -> Void)?   // runs a link action, with its on-screen note
+    /// Zoom with a finger or a fist, and point to turn the camera.
+    @Published var gestureExtras = UserDefaults.standard.object(forKey: "gestureExtras") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(gestureExtras, forKey: "gestureExtras"); tracker.gestureExtras = gestureExtras }
+    }
+    private var pointDir = 0
+    /// A hand sign from the camera.
+    func handSign(_ sign: HandSign) {
+        switch sign {
+        case .open: onGesture?("toggle-follow")
+        case .zoomIn: onGesture?("zoom/in")
+        case .zoomOut: onGesture?("zoom/out")
+        case .point(let d):
+            // Turn that way while the finger points, at a steady pace (slower when zoomed in).
+            // Renewed with every look; the server stops it if it isn't.
+            if pointDir == 0 { forgetAway(); pauseTracking() }
+            pointDir = d
+            let v = Double(d) * tracker.panDirection * 18 / max(1, state?.zoom ?? 1)
+            API.send("api/glide", ["pan": v, "tilt": 0])
+        case .pointStop:
+            pointDir = 0
+            API.send("api/glide", ["pan": 0, "tilt": 0])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.refresh() }
+        }
+    }
     var onOpenDebug: ((DebugTab?) -> Void)?
     /// The Debug window's tab (Room is its room scan).
     @Published var debugTab: DebugTab = .follow
@@ -410,7 +434,8 @@ final class Model: ObservableObject {
         tracker.eyeLine = eyeLine
         tracker.frameAll = frameEveryone
         tracker.gestures = gesturesOn
-        tracker.onPalm = { [weak self] in Task { @MainActor in self?.onGesture?() } }
+        tracker.gestureExtras = gestureExtras
+        tracker.onHandSign = { [weak self] sign in Task { @MainActor in self?.handSign(sign) } }
         _ = tracker.previewLayer
         tracker.onProblem = { [weak self] p in Task { @MainActor in self?.videoProblem = p } }
         let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
@@ -1084,6 +1109,22 @@ enum Level {
     }
 }
 
+/// A hand sign the camera answers to.
+enum HandSign: Equatable {
+    case open, zoomIn, zoomOut, point(Int), pointStop   // point: +1 towards the picture's right, -1 left
+    var hold: Double { switch self { case .open: return 1.5; case .zoomIn, .zoomOut: return 1; case .point: return 0.6; case .pointStop: return 0 } }
+    var name: String {
+        switch self {
+        case .open: return "open hand"
+        case .zoomIn: return "index finger up (zoom in)"
+        case .zoomOut: return "raised fist (zoom out)"
+        case .point(let d): return d > 0 ? "pointing right" : "pointing left"
+        case .pointStop: return "hand down"
+        }
+    }
+}
+struct HandRead { var sign: HandSign?; var at: CGPoint?; var note: String; var joints: [CGPoint?] }
+
 final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     weak var model: Model?
     let session = AVCaptureSession()
@@ -1104,11 +1145,13 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var wantSnapshot = false
     // Hand gestures: an open hand, fingers up, held still for a moment.
     var gestures = false
-    var onPalm: (() -> Void)?
+    /// Zoom with a finger or a fist, and point to turn (on top of the open hand).
+    var gestureExtras = true
+    var onHandSign: ((HandSign) -> Void)?
+    private var heldSign: HandSign?, pointing: HandSign?
     private var inCall = false
     private var lastHandLook = 0.0, palmSince: Double?, palmAt: CGPoint?, palmMiss = 0
     private var palmArmed = true, lastPalm = 0.0
-    private let PALM_HOLD = 1.5
     // Lost at the edge of the picture: keep turning that way for a moment to find them.
     private var search: (vpan: Double, vtilt: Double, until: Double)?
     // Lost for good (no face, no body, the edge search over): once, turn back to where they
@@ -1728,9 +1771,12 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         API.send("api/zoom", ["zoom": next, "light": true])
     }
 
-    /// Four looks a second (each takes 5–30 ms) for an open hand, clear of the face, held still
-    /// for 1.5 s. A wave moves, so saying
-    /// hello on a call doesn't count; the hand has to come down before it counts again.
+    /// Four looks a second (each takes 5–30 ms) for a hand sign, clear of the face, held
+    /// still: an open hand (1.5 s: Follow me on or off), the index finger up (1 s: zoom in,
+    /// again every 0.8 s while held), a raised fist (zoom out, the same), or pointing
+    /// sideways (0.6 s: the camera turns that way until the hand comes down). A wave moves,
+    /// so saying hello on a call doesn't count; the hand has to come down before an open
+    /// hand counts again.
     private func lookForPalm(_ pic: CIImage, _ now: Double) {
         guard now - lastHandLook >= 0.25 else { return }
         lastHandLook = now
@@ -1743,6 +1789,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // A hand in front of the face hides it, so use where it was in the last few seconds.
         let ref = face ?? (now - lastFaceAt < 5 ? lastFaceBox : nil)
         let near = ref.map { $0.insetBy(dx: -$0.width * 0.3, dy: -$0.height * 0.25) }
+        let aspect = Double(pic.extent.width / max(1, pic.extent.height))
         // Vision sometimes finds the same hand twice: of two that overlap, keep the surer one.
         var hands: [(VNHumanHandPoseObservation, CGRect)] = []
         for h in (req.results ?? []).sorted(by: { $0.confidence > $1.confidence }) {
@@ -1750,38 +1797,66 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if hands.contains(where: { Tracker.overlap($0.1, b) > 0.3 }) { continue }
             hands.append((h, b))
         }
-        let checks = hands.map { h, _ -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) in
-            let c = Tracker.palmCheck(h, faceX: ref.map { Double($0.midX) })
+        let checks = hands.map { h, _ -> HandRead in
+            var c = Tracker.handSign(h, faceX: ref.map { Double($0.midX) }, aspect: aspect, extras: gestureExtras)
             // The gesture is for the person facing the camera: with no face found, a hand on
             // your neck or a hand-like shape in the room can't be told apart, so it doesn't count.
-            if c.wrist != nil && ref == nil { return (nil, "no face in view", c.joints) }
+            if c.sign != nil && ref == nil { c.sign = nil; c.note = "no face in view" }
             let pts = c.joints.compactMap { $0 }
-            guard c.wrist != nil, let near, let x0 = pts.map(\.x).min(), let x1 = pts.map(\.x).max(),
-                  let y0 = pts.map(\.y).min(), let y1 = pts.map(\.y).max(),
-                  CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).intersects(near) else { return c }
-            return (nil, "too close to your face", c.joints)
+            if c.sign != nil, let near, let x0 = pts.map(\.x).min(), let x1 = pts.map(\.x).max(),
+               let y0 = pts.map(\.y).min(), let y1 = pts.map(\.y).max(),
+               CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).intersects(near) {
+                c.sign = nil; c.note = "too close to your face"
+            }
+            return c
         }
         if debugOn {
             dbg.handMs = (CACurrentMediaTime() - t0) * 1000
-            dbg.hands = checks.map { ($0.joints, $0.note, $0.wrist != nil) }
+            dbg.hands = checks.map { ($0.joints, $0.note, $0.sign != nil) }
         }
-        guard let at = checks.compactMap({ $0.wrist }).first else {
+        guard let hit = checks.first(where: { $0.sign != nil }), let sign = hit.sign, let at = hit.at else {
             palmMiss += 1
-            if palmMiss >= 2 { palmSince = nil; palmAt = nil; palmArmed = true; dbg.palmHeld = 0 }
+            if palmMiss >= 2 {
+                palmSince = nil; palmAt = nil; palmArmed = true; dbg.palmHeld = 0; heldSign = nil
+                if pointing != nil { pointing = nil; onHandSign?(.pointStop) }
+            }
             return
         }
         palmMiss = 0
-        if let p = palmAt, hypot(at.x - p.x, at.y - p.y) < 0.08, let since = palmSince {
-            dbg.palmHeld = palmArmed ? now - since : PALM_HOLD
-            if gestures && palmArmed && now - since >= PALM_HOLD && now - lastPalm > 3 {
-                palmArmed = false
+        let need = sign.hold
+        dbg.palmNeeded = need
+        // Pointing: once the camera is turning it follows the finger, not a still hand (the
+        // hand moves in the picture as the camera turns).
+        if let p = pointing {
+            if sign == p { onHandSign?(sign); return }
+            pointing = nil; onHandSign?(.pointStop)
+        }
+        if sign == heldSign, let p = palmAt, hypot(at.x - p.x, at.y - p.y) < 0.08, let since = palmSince {
+            dbg.palmHeld = palmArmed ? min(need, now - since) : need
+            guard gestures, palmArmed, now - since >= need else { return }
+            switch sign {
+            case .open:
+                guard now - lastPalm > 3 else { return }
+                palmArmed = false   // down and up again for the next one
                 lastPalm = now
-                debugLog(String(format: "open hand: switching Follow me (wrist %.2f,%.2f, %d hand(s), face %@, %.1fs after start)",
-                                at.x, at.y, checks.count, ref == nil ? "no" : "yes", now - startedAt))
-                onPalm?()
+                debugLog(String(format: "open hand: switching Follow me (wrist %.2f,%.2f, %d hand(s), %.1fs after start)",
+                                at.x, at.y, checks.count, now - startedAt))
+                onHandSign?(.open)
+            case .zoomIn, .zoomOut:
+                // Again every 0.8 s while it's held.
+                guard now - lastPalm > 0.8 else { return }
+                lastPalm = now
+                debugLog("hand sign: \(sign.name)")
+                onHandSign?(sign)
+            case .point:
+                pointing = sign
+                debugLog("hand sign: \(sign.name), turning that way")
+                onHandSign?(sign)
+            case .pointStop: break
             }
         } else {
-            palmSince = now   // new, or moved: start counting again
+            heldSign = sign
+            palmSince = now   // new, moved, or a different sign: start counting again
             palmAt = at
             dbg.palmHeld = 0
         }
@@ -1811,7 +1886,8 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         return ia / (Double(a.width * a.height + b.width * b.height) - ia)
     }
 
-    static func palmCheck(_ h: VNHumanHandPoseObservation, faceX: Double? = nil) -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) {
+    static func handSign(_ h: VNHumanHandPoseObservation, faceX: Double? = nil, aspect: Double = 16.0 / 9,
+                         extras: Bool = true) -> HandRead {
         let pts = (try? h.recognizedPoints(.all)) ?? [:]
         let joints: [CGPoint?] = handJoints.map { j in
             pts[j].flatMap { $0.confidence > 0.2 ? CGPoint(x: $0.location.x, y: 1 - $0.location.y) : nil }
@@ -1820,29 +1896,65 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             guard let p = pts[j], p.confidence > 0.2 else { return nil }
             return CGPoint(x: p.location.x, y: 1 - p.location.y)
         }
-        func dist(_ a: CGPoint, _ b: CGPoint) -> Double { hypot(a.x - b.x, a.y - b.y) }
-        func no(_ why: String) -> (CGPoint?, String, [CGPoint?]) { (nil, why, joints) }
+        // Distances in the picture's proportions (x is wider than y).
+        func dist(_ a: CGPoint, _ b: CGPoint) -> Double { hypot(Double(a.x - b.x) * aspect, Double(a.y - b.y)) }
+        func no(_ why: String) -> HandRead { HandRead(sign: nil, at: nil, note: why, joints: joints) }
         guard let wrist = pt(.wrist) else { return no("can't see the wrist") }
-        let fingers: [(String, VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] =
-            [("index", .indexTip, .indexPIP), ("middle", .middleTip, .middlePIP),
-             ("ring", .ringTip, .ringPIP), ("little", .littleTip, .littlePIP)]
-        var reach = 0.0
-        for (name, tip, pip) in fingers {
+        let fingers: [(String, VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] =
+            [("index", .indexTip, .indexPIP, .indexMCP), ("middle", .middleTip, .middlePIP, .middleMCP),
+             ("ring", .ringTip, .ringPIP, .ringMCP), ("little", .littleTip, .littlePIP, .littleMCP)]
+        // Each finger: straight (the tip well beyond the middle joint, seen from the wrist),
+        // curled (the tip no further out than the middle joint), or in between.
+        var straight: [Bool] = [], curled: [Bool] = []
+        for (name, tip, pip, _) in fingers {
             guard let t = pt(tip), let m = pt(pip) else { return no("can't see the \(name) finger") }
-            guard dist(t, wrist) > dist(m, wrist) * 1.15 else { return no("\(name) finger bent") }
-            guard t.y < wrist.y - 0.02 else { return no("fingers not pointing up") }
-            reach = max(reach, dist(t, wrist))
+            straight.append(dist(t, wrist) > dist(m, wrist) * 1.15)
+            curled.append(dist(t, wrist) < dist(m, wrist) * 1.02)
         }
-        guard reach > 0.08 else { return no(String(format: "too far away (size %.2f, needs 0.08)", reach)) }
-        // Palm or back? With the hand raised beside the face, a palm turned to the camera has
-        // its thumb side (the index knuckle) towards the face: true for either hand, and with
-        // the picture mirrored or not. Without a face to go by, don't judge.
-        if let fx = faceX, abs(fx - Double(wrist.x)) > 0.03,
-           let i = pt(.indexMCP), let l = pt(.littleMCP), abs(Double(i.x - l.x)) > reach * 0.12,
-           (i.x > l.x) != (fx > Double(wrist.x)) {
-            return no("back of the hand: turn your palm to the camera")
+        // The hand's size: wrist to the middle finger's knuckle.
+        guard let mm = pt(.middleMCP), let im = pt(.indexMCP) else { return no("can't see the knuckles") }
+        let size = dist(mm, wrist)
+        guard size > 0.04 else { return no(String(format: "too far away (size %.2f, needs 0.04)", size)) }
+
+        if straight.allSatisfy({ $0 }) {
+            for (_, tip, _, _) in fingers {
+                guard let t = pt(tip), t.y < wrist.y - 0.02 else { return no("fingers not pointing up") }
+            }
+            // Palm or back? With the hand raised beside the face, a palm turned to the camera has
+            // its thumb side (the index knuckle) towards the face: true for either hand, and with
+            // the picture mirrored or not. Without a face to go by, don't judge.
+            if let fx = faceX, abs(fx - Double(wrist.x)) > 0.03,
+               let l = pt(.littleMCP), abs(Double(im.x - l.x)) > size * 0.24,
+               (im.x > l.x) != (fx > Double(wrist.x)) {
+                return no("back of the hand: turn your palm to the camera")
+            }
+            return HandRead(sign: .open, at: wrist, note: "open hand", joints: joints)
         }
-        return (wrist, "open hand", joints)
+        guard extras else { return no("not an open hand") }
+        // The thumb: thumbs up and down are macOS's video reactions (fireworks, rain), so a
+        // fist with the thumb sticking out up or down isn't a sign here.
+        let thumbOut: Bool = {
+            guard let tt = pt(.thumbTip) else { return false }
+            return Double(tt.y) < Double(im.y) - size * 0.35 || Double(tt.y) > Double(wrist.y) + size * 0.1
+        }()
+        if straight[0] && curled[1] && curled[2] && curled[3], let it = pt(.indexTip) {
+            let dx = Double(it.x - im.x) * aspect, dy = Double(it.y - im.y)
+            if -dy > abs(dx) * 1.5 {
+                return HandRead(sign: .zoomIn, at: wrist, note: "index finger up: zoom in", joints: joints)
+            }
+            if abs(dx) > abs(dy) * 1.5 {
+                let dir = dx > 0 ? 1 : -1
+                return HandRead(sign: .point(dir), at: wrist, note: "pointing \(dir > 0 ? "right" : "left") (in the picture): turn that way", joints: joints)
+            }
+            return no("index finger out, but neither up nor sideways")
+        }
+        if curled.allSatisfy({ $0 }) {
+            guard !thumbOut else { return no("thumb up or down: that's a macOS reaction, not a sign here") }
+            // Raised: the knuckles above the wrist, not a hand resting on the desk.
+            guard Double(im.y) < Double(wrist.y) - size * 0.4 else { return no("fist not raised") }
+            return HandRead(sign: .zoomOut, at: wrist, note: "raised fist: zoom out", joints: joints)
+        }
+        return no("no sign")
     }
 
     /// Midpoint between the pupils (or eye outlines), in normalized top-left coordinates.
@@ -2000,7 +2112,6 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         dbg.following = mode == .on
         dbg.mirrored = panSign < 0
         dbg.gestures = gestures
-        dbg.palmNeeded = PALM_HOLD
         dbg.span = String(format: "%.0f° × %.0f°", spanX / zoom, spanY / zoom)
         let d = dbg
         DispatchQueue.main.async { self.onDebug?(d) }
@@ -2766,7 +2877,12 @@ struct SettingsPage: View {
             card {
                 VStack(alignment: .leading, spacing: 6) {
                     toggle("Hand gestures", $m.gesturesOn)
-                    Text("Raise an open hand and hold it still for a second to turn Follow me on or off. Watched only while the camera is on anyway: in a call, with Follow me, or with the preview.")
+                    if m.gesturesOn {
+                        toggle("Zoom and point too", $m.gestureExtras)
+                    }
+                    Text(m.gestureExtras
+                         ? "Raise your hand clear of your face and hold it still. Open hand (1.5 s): Follow me on or off. Index finger up: zoom in; raised fist: zoom out (again every moment while held). Point sideways: the camera turns that way until your hand comes down. Watched only while the camera is on anyway: in a call, with Follow me, or with the preview."
+                         : "Raise an open hand clear of your face and hold it still for 1.5 s to turn Follow me on or off. Watched only while the camera is on anyway: in a call, with Follow me, or with the preview.")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -3230,7 +3346,7 @@ struct DebugView: View {
                     ProgressView(value: min(d.palmHeld, d.palmNeeded), total: d.palmNeeded)
                         .controlSize(.small)
                     if let ms = d.handMs { row("hand look", String(format: "%.0f ms, 4 a second", ms)) }
-                    Text("Raise an open hand, fingers up, away from your face, and hold it still for 1.5 s. It's the only gesture: it turns Follow me on or off. Green hand: open hand; orange: seen, but not counted (the note says why). Outside this window it's watched only while the camera is on anyway: in a call, with Follow me, or with the preview.")
+                    Text("Hold a hand clear of your face, still: open hand (1.5 s) turns Follow me on or off; index finger up (1 s) zooms in, a raised fist zooms out; pointing sideways (0.6 s) turns the camera that way. Thumbs up or down and the peace sign are left alone: macOS uses them for reactions. Green hand: a sign; orange: seen, but not counted (the note says why). Outside this window it's watched only while the camera is on anyway: in a call, with Follow me, or with the preview.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
     }
@@ -4927,7 +5043,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.onIconChange = { [weak self] in self?.updateIcon() }
             model.onMeetingStart = { [weak self] in self?.show() }
             model.onHotkeysChange = { [weak self] in self?.installHotkeys() }
-            model.onGesture = { [weak self] in self?.perform("toggle-follow") }
+            model.onGesture = { [weak self] a in self?.perform(a) }
             model.onOpenDebug = { [weak self] t in self?.openDebug(t) }
         }
         installHotkeys()
