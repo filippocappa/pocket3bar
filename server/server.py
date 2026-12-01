@@ -269,15 +269,38 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(503, {"connected": False, "error": str(e)})
 
+    def _local(self):
+        """Only this Mac's own app and panel may talk to us, not any web page that's open.
+        Host blocks DNS rebinding; Origin blocks other sites posting to localhost."""
+        local = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") not in local or (origin and origin not in {"http://" + h for h in local}):
+            self._send(403, {"error": "forbidden"})
+            return False
+        return True
+
     def do_GET(self):
+        if not self._local():
+            return
         if self.path in ("/", "/index.html"):
             with open(os.path.join(HERE, "panel.html"), "rb") as f:
                 return self._send(200, f.read(), "text/html; charset=utf-8")
+        if self.path != "/api/state":   # everything that moves the camera is POST-only
+            return self._send(405, {"error": "use POST"})
         self._api({})
 
     def do_POST(self):
+        if not self._local():
+            return
+        # Requiring JSON means a cross-site page can't send this without a CORS preflight,
+        # which we never approve.
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+            return self._send(415, {"error": "send JSON"})
         n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(n) or b"{}")
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            return self._send(400, {"error": "bad JSON"})
         self._api(body)
 
 
