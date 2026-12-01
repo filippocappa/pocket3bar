@@ -167,7 +167,7 @@
 
       <div class="card" style="padding: 10px">
         <div class="ctrl">
-          <div class="joy" id="joy" title="Drag to point the camera. The further you drag, the faster it turns. Arrow keys work too.">
+          <div class="joy" id="joy" title="Drag to point the camera. The further you drag, the faster it turns. Double-click to straighten it. Arrow keys work too.">
             <svg class="chev" style="--r:0deg" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 6.5L5 3.5 8 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="chev" style="--r:90deg" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 6.5L5 3.5 8 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="chev" style="--r:180deg" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 6.5L5 3.5 8 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="chev" style="--r:270deg" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 6.5L5 3.5 8 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span class="knob" id="knob"><i></i></span>
           </div>
@@ -331,7 +331,7 @@ function preset(i, save) {
 // Joystick, like the app: drag the knob (or press anywhere on the pad) and the camera turns
 // that way, faster the further out you go; let go and it springs back and stops.
 const joy = $("joy"), knob = $("knob"), REACH = (120 - 40) / 2 - 4;
-let joyVec = [0, 0], joyTimer = null, joyLast = 0, joyPointer = null;
+let joyVec = [0, 0], joyTimer = null, joyLast = 0, joyPointer = null, joyDown = null, lastTap = 0;
 function joystick(x, y) {
   joyVec = [x, y];
   if (!joyTimer) { pauseTracking(); joyTimer = setInterval(sendJoy, 100); }
@@ -364,12 +364,19 @@ function joyAt(e) {
 }
 joy.addEventListener("pointerdown", (e) => {
   e.preventDefault(); joyPointer = e.pointerId; joy.setPointerCapture(e.pointerId);
+  joyDown = { x: e.clientX, y: e.clientY, t: performance.now() };
   joy.classList.add("active"); joyAt(e);
 });
 joy.addEventListener("pointermove", (e) => { if (e.pointerId === joyPointer) joyAt(e); });
 function joyRelease(e) {
   if (e.pointerId !== joyPointer) return;
   joyPointer = null; joy.classList.remove("active"); moveKnob(0, 0); joystickEnd();
+  // Two quick clicks straighten the camera, like double-tapping the Pocket's joystick.
+  const now = performance.now();
+  const tap = e.type === "pointerup" && joyDown && now - joyDown.t < 300 && Math.hypot(e.clientX - joyDown.x, e.clientY - joyDown.y) < 6;
+  joyDown = null;
+  if (tap && now - lastTap < 450) { lastTap = 0; start("level"); setTimeout(() => { pauseTracking(); api("/api/recentre", {}); }, 150); }
+  else lastTap = tap ? now : 0;
 }
 ["pointerup", "pointercancel", "lostpointercapture"].forEach((ev) => joy.addEventListener(ev, joyRelease));
 
@@ -387,11 +394,19 @@ for (const k of ["zoom", "roll"]) {
   el.addEventListener("pointerdown", () => (dragging = k));
   el.addEventListener("pointerup", () => (dragging = null));
   el.addEventListener("input", () => {
-    if (k === "roll" && Math.abs(+el.value) <= 3) el.value = 0;   // snaps to level
+    if (k === "roll") {
+      // Snap to level only when coming back into ±3° from further out; moving out from 0 still allows 1°, 2°, 3°.
+      const pos = +el.value, last = rollLast ?? (S ? S.roll : 0);
+      rollLast = pos;
+      if (Math.abs(pos) <= 3) { if (Math.abs(last) > 3) rollSnapped = true; } else rollSnapped = false;
+      if (rollSnapped) el.value = 0;
+    }
     $(k + "V").textContent = k === "zoom" ? (+el.value).toFixed(1) + "×" : el.value + "°";
     api("/api/" + k, { [k]: +el.value });
   });
 }
+let rollLast = null, rollSnapped = false;
+$("roll").addEventListener("change", () => { rollLast = null; rollSnapped = false; });
 $("zoomReset").onclick = () => api("/api/zoom", { zoom: 1 });
 $("rollReset").onclick = () => api("/api/roll", { roll: 0 });
 

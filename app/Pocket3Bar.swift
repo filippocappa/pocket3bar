@@ -98,6 +98,8 @@ final class Model: ObservableObject {
     @Published var eyes: CGPoint?          // between the eyes, normalized, top-left origin
     @Published var zoomDraft: Double?      // while dragging the zoom slider
     @Published var rollDraft: Double?
+    /// Tilt horizon snaps to 0 only on the way back: these remember where the drag was.
+    var rollLast: Double?, rollSnapped = false
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var videoProblem: String?
     @Published var previewOn = UserDefaults.standard.object(forKey: "previewOn") as? Bool ?? true {
@@ -289,6 +291,12 @@ final class Model: ObservableObject {
     }
 
     func recentre() { start("level"); pauseTracking(); post("api/recentre") }
+    /// Double-click on the joystick, like on the Pocket itself. Waits a moment so the
+    /// joystick's last glide reaches the server before the move.
+    func joystickDoubleTap() {
+        start("level")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.recentre() }
+    }
     func flip() { start("flip"); pauseTracking(); post("api/flip") }
 
     /// Mark a tile action as under way; `arrived` clears it once the camera gets there.
@@ -681,6 +689,8 @@ struct Joystick: View {
     @ObservedObject var m: Model
     @State private var knob: CGSize = .zero
     @State private var active = false
+    @State private var pressedAt: Date?
+    @State private var lastTap: Date?
     let size: CGFloat = 120, knobSize: CGFloat = 40
     var reach: CGFloat { (size - knobSize) / 2 - 4 }
 
@@ -707,6 +717,7 @@ struct Joystick: View {
         .contentShape(Circle())
         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { g in
+                if pressedAt == nil { pressedAt = Date() }
                 // Pressing on the pad moves the knob there; dragging moves it with the pointer.
                 var v = CGSize(width: g.location.x - size / 2, height: g.location.y - size / 2)
                 let d = hypot(v.width, v.height)
@@ -715,12 +726,18 @@ struct Joystick: View {
                 withAnimation(.interactiveSpring(response: 0.15)) { knob = v }
                 m.joystick(Double(v.width / reach), Double(-v.height / reach))
             }
-            .onEnded { _ in
+            .onEnded { g in
                 active = false
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) { knob = .zero }
                 m.joystickEnd()
+                // Two quick clicks straighten the camera, like double-tapping the Pocket's joystick.
+                let tap = Date().timeIntervalSince(pressedAt ?? .distantPast) < 0.3
+                    && hypot(g.translation.width, g.translation.height) < 6
+                pressedAt = nil
+                if tap, let l = lastTap, Date().timeIntervalSince(l) < 0.45 { lastTap = nil; m.joystickDoubleTap() }
+                else { lastTap = tap ? Date() : nil }
             })
-        .help("Drag to point the camera. The further you drag, the faster it turns.")
+        .help("Drag to point the camera. The further you drag, the faster it turns. Double-click to straighten it.")
     }
 }
 
@@ -915,15 +932,22 @@ struct PanelView: View {
                 slider("Tilt horizon", value: "\(Int(m.rollDraft ?? s.roll))°", reset: "Click to level the horizon",
                        onReset: { m.post("api/roll", ["roll": 0]) }) {
                     Slider(value: Binding(get: { m.rollDraft ?? s.roll },
-                                          set: { var r = $0.rounded()
-                                                  if abs(r) <= 3 { r = 0 }   // snaps to level
+                                          set: { raw in
+                                                  // Snap to level only when coming back into ±3° from further out;
+                                                  // moving out from 0 still allows 1°, 2°, 3°.
+                                                  let pos = raw.rounded()
+                                                  let last = m.rollLast ?? (m.rollDraft ?? s.roll)
+                                                  m.rollLast = pos
+                                                  if abs(pos) <= 3 { if abs(last) > 3 { m.rollSnapped = true } }
+                                                  else { m.rollSnapped = false }
+                                                  let r = m.rollSnapped ? 0 : pos
                                                   let was = m.rollDraft ?? s.roll
                                                   if r != was {
                                                       if r == 0 { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
                                                       m.rollDraft = r; m.post("api/roll", ["roll": Int(r)])
                                                   } }),
                            in: s.ranges.roll[0]...max(s.ranges.roll[1], s.ranges.roll[0] + 1),
-                           onEditingChanged: { if !$0 { m.rollDraft = nil } })
+                           onEditingChanged: { if !$0 { m.rollDraft = nil; m.rollLast = nil; m.rollSnapped = false } })
                 }
             }
             .padding(.trailing, 8)
