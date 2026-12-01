@@ -1325,6 +1325,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         let checks = hands.map { h, _ -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) in
             let c = Tracker.palmCheck(h, faceX: ref.map { Double($0.midX) })
+            // The gesture is for the person facing the camera: with no face found, a hand on
+            // your neck or a hand-like shape in the room can't be told apart, so it doesn't count.
+            if c.wrist != nil && ref == nil { return (nil, "no face in view", c.joints) }
             let pts = c.joints.compactMap { $0 }
             guard c.wrist != nil, let near, let x0 = pts.map(\.x).min(), let x1 = pts.map(\.x).max(),
                   let y0 = pts.map(\.y).min(), let y1 = pts.map(\.y).max(),
