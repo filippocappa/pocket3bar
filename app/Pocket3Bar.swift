@@ -164,6 +164,67 @@ final class Model: ObservableObject {
     }
     var onGesture: (() -> Void)?
     var onOpenDebug: (() -> Void)?
+    @Published var levelling: String?
+    @Published var levelResult: String?
+
+    /// Find the horizon and straighten it. Vision guesses the tilt from the straight lines
+    /// in the picture, but walls seen at an angle lean one way on the left and the other way
+    /// on the right, so look a little left, ahead and right and average. Take that off the
+    /// horizon setting, and look again, up to three rounds, until it's within 1°.
+    func findHorizon() {
+        guard levelling == nil, let s0 = state else { return }
+        let wasFollowing = trackMode == .on, wasHolding = s0.hold
+        if wasFollowing { setTracking(.off) }
+        let home = (s0.target?[0] ?? s0.pan, s0.target?[1] ?? s0.tilt)
+        levelResult = nil
+        Task { @MainActor in
+            var roll = s0.roll
+            var result = "Couldn't see straight lines on both sides to tell. Try facing a part of the room with more edges."
+            for round in 1...3 {
+                levelling = "Looking around, round \(round) of 3…"
+                // Median reading at a pan offset (two tries: the first can miss while the camera wakes).
+                @MainActor func look(_ dp: Double) async -> Double? {
+                    await run("api/goto", ["pan": home.0 + dp, "tilt": home.1])
+                    try? await Task.sleep(nanoseconds: 1_300_000_000)   // get there and settle
+                    for _ in 0..<2 {
+                        let t = tracker
+                        let r = await withCheckedContinuation { c in t.measureHorizon(1.0) { c.resume(returning: $0) } }.sorted()
+                        if r.count >= 3 { return r[r.count / 2] }
+                    }
+                    return nil
+                }
+                // A left and a right reading balance each other; if one side has nothing
+                // straight to go by, look further that way.
+                var left = await look(-20)
+                if left == nil { left = await look(-35) }
+                let ahead = await look(0)
+                var right = await look(20)
+                if right == nil { right = await look(35) }
+                let reads = [left, ahead, right].compactMap { $0 }
+                guard let l = left, let r = right else { break }
+                let tilt = ((l + r) / 2 + (ahead ?? (l + r) / 2)) / 2
+                debugLog(String(format: "find horizon: round %d, readings %@ → tilt %+.1f° at setting %.0f°", round,
+                                reads.map { String(format: "%+.1f", $0) }.joined(separator: " "), tilt, roll))
+                if abs(tilt) < 1 {
+                    result = String(format: "Level (within %.1f°). Horizon setting %d°.", abs(tilt), Int(roll)); break
+                }
+                // Positive roll lifts the right side, so take the tilt off it.
+                let next = max(-30, min(30, (roll - tilt).rounded()))
+                if next == roll { result = "Horizon setting \(Int(roll))°: as straight as it goes in whole degrees."; break }
+                roll = next
+                rollDraft = roll; letGo(zoom: false)
+                await run("api/roll", ["roll": Int(roll)])
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                result = "Horizon setting \(Int(roll))°."
+            }
+            await run("api/goto", ["pan": home.0, "tilt": home.1])
+            if !wasHolding { await run("api/release") }
+            if wasFollowing { setTracking(.on) }
+            levelling = nil
+            levelResult = result
+            debugLog("find horizon: " + result)
+        }
+    }
     @Published var autoOpen = UserDefaults.standard.object(forKey: "autoOpen") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoOpen, forKey: "autoOpen") }
     }
@@ -517,6 +578,11 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var debugOn = false
     var onDebug: ((TrackDebug) -> Void)?
     private var dbg = TrackDebug(), lastDebugLog = 0.0, lastHorizon = 0.0
+    // Measuring the horizon for "Find the horizon": readings over a second or so.
+    private var horizonReads: [Double] = [], horizonFor = 0.0, horizonUntil = 0.0, lastHorizonRead = 0.0
+    private var horizonDone: (([Double]) -> Void)?, horizonToken = 0
+    // Where the face was last seen, for a while after: a hand in front of it hides it.
+    private var lastFaceBox: CGRect?, lastFaceAt = 0.0
     private var crop = (left: 0.0, top: 0.0, wv: 1.0, hv: 1.0)
 
     private var snap: ((Data?) -> Void)?, snapSkip = 0
@@ -586,7 +652,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     /// Restart the camera if the preview or tracking still wants it.
     private func restartIfWanted(reattach: Bool, why: String) {
-        guard wantPreview || wantTracking || inCall || debugOn else { return }
+        guard wantPreview || wantTracking || inCall || debugOn || horizonDone != nil else { return }
         debugLog("restarting camera: \(why)")
         start(reattach: reattach) { [weak self] err in self?.onProblem?(err) }
     }
@@ -626,7 +692,8 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func stopIfUnused() {
         queue.async {
             if !self.wantTracking { self.glideStop(); self.face = nil; self.eyes = nil }
-            if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && !self.inCall && !self.debugOn && self.session.isRunning {
+            if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && !self.inCall && !self.debugOn
+                && self.horizonDone == nil && self.session.isRunning {
                 self.session.stopRunning()
                 debugLog("session stopped")
             }
@@ -634,6 +701,30 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     /// Keep the camera open while another app (a call) has it on, to watch for a raised hand.
+    /// Vision's horizon readings (degrees, positive = rises to the right) for about `secs`
+    /// seconds of picture, turning the camera on if it's off.
+    func measureHorizon(_ secs: Double, _ done: @escaping ([Double]) -> Void) {
+        queue.async {
+            self.horizonToken += 1
+            let token = self.horizonToken
+            self.horizonReads = []; self.horizonFor = secs; self.horizonUntil = 0
+            self.horizonDone = done
+            self.start { _ in }
+            // No pictures at all (camera gone): give up rather than wait forever.
+            self.queue.asyncAfter(deadline: .now() + secs + 5) {
+                if self.horizonToken == token { self.finishHorizon() }
+            }
+        }
+    }
+
+    private func finishHorizon() {
+        guard let done = horizonDone else { return }
+        horizonDone = nil
+        debugLog("horizon readings: " + horizonReads.map { String(format: "%+.1f", $0) }.joined(separator: " "))
+        done(horizonReads)
+        stopIfUnused()
+    }
+
     /// The debug window keeps the camera on and looks for everything, even with Follow me off.
     func setDebug(_ on: Bool, _ feed: ((TrackDebug) -> Void)?) {
         queue.async {
@@ -764,6 +855,17 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let pic = CIImage(cvPixelBuffer: px).cropped(to: vis)
             .transformed(by: CGAffineTransform(translationX: -vis.minX, y: -vis.minY))
 
+        if horizonDone != nil {
+            if horizonUntil == 0 { horizonUntil = now + horizonFor }
+            if now - lastHorizonRead >= 0.15 {
+                lastHorizonRead = now
+                let h = VNDetectHorizonRequest()
+                try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([h])
+                if let a = h.results?.first?.angle { horizonReads.append(Double(a) * 180 / .pi) }
+            }
+            if now >= horizonUntil { finishHorizon() }
+        }
+
         if gestures || debugOn { lookForPalm(pic, now) }
         guard wantTracking || debugOn else { return }
 
@@ -798,6 +900,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             } else { face = f }
             if let pe = eyes { eyes = CGPoint(x: pe.x + (e.x - pe.x) * a, y: pe.y + (e.y - pe.y) * a) } else { eyes = e }
             lastSeen = now
+            lastFaceBox = f; lastFaceAt = now
         } else if now - lastSeen > 0.8, eyes != nil {
             // Gone. If they left at the side, they're probably just past it: keep turning
             // that way for a moment (at least 15°/s) to find them again.
@@ -894,9 +997,11 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let req = VNDetectHumanHandPoseRequest()
         req.maximumHandCount = 2
         try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
-        // A hand on or next to the face (chin on your palm, scratching your head) doesn't
-        // count: it has to be raised clear of it, at least half a face width away.
-        let near = face.map { $0.insetBy(dx: -$0.width * 0.5, dy: -$0.height * 0.25) }
+        // A hand on, in front of or next to the face (chin on your palm, scratching your head)
+        // doesn't count: it has to be raised clear of it, at least half a face width away.
+        // A hand in front of the face hides it, so use where it was in the last few seconds.
+        let ref = face ?? (now - lastFaceAt < 5 ? lastFaceBox : nil)
+        let near = ref.map { $0.insetBy(dx: -$0.width * 0.5, dy: -$0.height * 0.25) }
         let checks = (req.results ?? []).map { h -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) in
             let c = Tracker.palmCheck(h)
             let pts = c.joints.compactMap { $0 }
@@ -1377,12 +1482,13 @@ struct PanelView: View {
                        onReset: { m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0]) }) {
                     Slider(value: Binding(get: { m.rollDraft ?? s.roll },
                                           set: { raw in
-                                                  // Snap to level only when coming back into ±3° from further out;
-                                                  // moving out from 0 still allows 1°, 2°, 3°.
+                                                  // Coming back towards level, ±1° snaps to 0 (with a tick), so
+                                                  // it's easy to land on. Every other value, 1° included when
+                                                  // moving out from 0, can still be set.
                                                   let pos = raw.rounded()
                                                   let last = m.rollLast ?? (m.rollDraft ?? s.roll)
                                                   m.rollLast = pos
-                                                  if abs(pos) <= 3 { if abs(last) > 3 { m.rollSnapped = true } }
+                                                  if abs(pos) <= 1 { if abs(last) > 1 { m.rollSnapped = true } }
                                                   else { m.rollSnapped = false }
                                                   let r = m.rollSnapped ? 0 : pos
                                                   let was = m.rollDraft ?? s.roll
@@ -1990,14 +2096,17 @@ struct DebugView: View {
                     row("picture tilt", d.horizon.map { abs($0) < 0.5 ? "level" :
                         String(format: "%.1f° %@", abs($0), $0 > 0 ? "up to the right" : "down to the right") } ?? "can't tell")
                     row("horizon setting", m.state.map { "\(Int($0.roll))°" } ?? "–")
-                    if let h = d.horizon, abs(h) >= 0.5, let s = m.state {
-                        // Positive roll lifts the right side, so take the tilt off it.
-                        let to = Int(max(-30, min(30, (s.roll - h).rounded())))
-                        Button("Straighten (horizon setting \(to)°)") {
-                            m.rollDraft = Double(to); m.letGo(zoom: false); m.post("api/roll", ["roll": to])
-                        }.controlSize(.small)
+                    HStack(spacing: 6) {
+                        Button(m.levelling ?? "Find the horizon") { m.findHorizon() }
+                            .disabled(m.levelling != nil || m.state == nil)
+                        Button("Reset to 0°") {
+                            m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0])
+                        }.disabled(m.levelling != nil)
+                    }.controlSize(.small)
+                    if let r = m.levelResult {
+                        Text(r).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text("Cyan line: Vision's guess at the room's horizon, from the straight lines it sees in the picture (not your face, since heads tilt). An estimate: shelves, walls seen at an angle and the wide lens can fool it, so it changes as the camera turns. Straighten uses it; check against a door frame in the middle of the picture.")
+                    Text("Cyan line: Vision's guess at the room's horizon, from the straight lines it sees in the picture (not your face, since heads tilt). An estimate: shelves, walls seen at an angle and the wide lens can fool it, so it changes as the camera turns. Find the horizon turns the camera a little left and right and averages, which cancels most of that out, then sets the horizon. Check against a door frame in the middle of the picture.")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 4) {
@@ -2202,6 +2311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case ("show", _): show()
             case ("settings", _): openSettings()
             case ("debug", _): openDebug()
+            case ("horizon", _): MainActor.assumeIsolated { model.findHorizon() }
             case ("follow", _), ("track", nil), ("track", "on"):
                 m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video")
             case ("hold", _), ("track", "off"), ("track-off", _):

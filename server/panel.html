@@ -420,10 +420,11 @@ for (const k of ["zoom", "roll"]) {
   document.addEventListener("pointerup", () => { if (dragging === k) dragging = null; });   // even if let go outside
   el.addEventListener("input", () => {
     if (k === "roll") {
-      // Snap to level only when coming back into ±3° from further out; moving out from 0 still allows 1°, 2°, 3°.
+      // Coming back towards level, ±1° snaps to 0 so it's easy to land on; every other value
+      // (1° too, moving out from 0) can still be set. It used to snap ±3°, which made 1–3° hard to reach.
       const pos = +el.value, last = rollLast ?? (S ? S.roll : 0);
       rollLast = pos;
-      if (Math.abs(pos) <= 3) { if (Math.abs(last) > 3) rollSnapped = true; } else rollSnapped = false;
+      if (Math.abs(pos) <= 1) { if (Math.abs(last) > 1) rollSnapped = true; } else rollSnapped = false;
       if (rollSnapped) el.value = 0;
     }
     $(k + "V").textContent = k === "zoom" ? (+el.value).toFixed(1) + "×" : el.value + "°";

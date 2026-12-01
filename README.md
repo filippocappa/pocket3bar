@@ -77,6 +77,7 @@ open ~/Applications/Pocket3Bar.app
   | `pocket3bar://zoom/in` · `zoom/out` · `zoom/2.5` | Zoom |
   | `pocket3bar://show` · `settings` | Open the menu, or its settings |
   | `pocket3bar://debug` | Open "Follow me: what it sees" (also in Settings) |
+  | `pocket3bar://horizon` | Find the horizon: look around a little and straighten the picture |
 
   `pocket3bar://track` and `track-off` still work too.
 
