@@ -326,7 +326,9 @@ final class Model: ObservableObject {
                 let c = try await Task.detached(priority: .userInitiated) { try Depth.build(stops) }.value
                 room.cloud = c
                 room.show3D = true
-                room.status = "\(c.count / 1000)k points from \(stops.count) views. Drag to turn it, scroll to zoom. The distances are the model's guess, so the shape is right but not the size."
+                let left = c.blank.isEmpty ? "" : " Left out \(c.blank.count) of bare wall up close (" + c.blank.map { String(format: "%.0f°", $0) }.joined(separator: ", ") + ")."
+                room.status = "\(c.count / 1000)k points from \(stops.count - c.blank.count) views. Drag to turn it, scroll to zoom." + left
+                    + (c.note.contains("face") ? " Sizes come from your face, so they're roughly right." : " The distances are the model's guess, so the shape is right but not the size.")
                 debugLog(String(format: "room 3D: %d points, %d edge points, %.1f s; scales %@", c.count, c.edgeCount,
                                 CACurrentMediaTime() - t0, c.note))
             } catch {
@@ -2616,10 +2618,28 @@ struct ScanStop { let pan: Double; let tilt: Double; let image: CGImage; let edg
 struct RoomCloud {
     let id = UUID()
     var xyz: [Float] = [], rgb: [Float] = []
+    var blank: [Double] = []   // views left out: bare wall up close
     var edgeXYZ: [Float] = [], edgeRGB: [Float] = []
     var note = ""
     var count: Int { xyz.count / 3 }
     var edgeCount: Int { edgeXYZ.count / 3 }
+    /// Drop what's far beyond the room, like the corridor seen through a door: the depth
+    /// model makes that run off for metres. The room ends a bit past where most points are.
+    mutating func trimFar() {
+        func r(_ a: [Float], _ i: Int) -> Float { (a[i] * a[i] + a[i + 2] * a[i + 2]).squareRoot() }
+        let rs = stride(from: 0, to: xyz.count, by: 3).map { r(xyz, $0) }.sorted()
+        guard rs.count > 100 else { return }
+        let cap = rs[rs.count * 95 / 100] * 1.3
+        func keep(_ a: inout [Float], _ c: inout [Float]) {
+            var a2: [Float] = [], c2: [Float] = []
+            a2.reserveCapacity(a.count); c2.reserveCapacity(c.count)
+            for i in stride(from: 0, to: a.count, by: 3) where r(a, i) <= cap {
+                a2 += a[i..<(i + 3)]; c2 += c[i..<(i + 3)]
+            }
+            a = a2; c = c2
+        }
+        keep(&xyz, &rgb); keep(&edgeXYZ, &edgeRGB)
+    }
 }
 
 final class Room: ObservableObject {
@@ -2879,7 +2899,9 @@ enum Depth {
         let mid = stops.map(\.pan).reduce(0, +) / Double(stops.count)
         struct View {
             let s: ScanStop, map: Map, rgb: [UInt8], aspect: Double, yaw: Double
+            let person: Mask?, face: (d: Double, z: Double)?
             var a: Float = 1.833, b: Float = 0.167   // nearness → 1/metres: 1 → 0.5 m, 0 → 6 m
+            func isPerson(_ u: Double, _ y: Double) -> Bool { person?.at(u, y) ?? false }
         }
         var views: [View] = []
         // The last scan's files are replaced afterwards, not before: they may be what's being rebuilt.
@@ -2895,7 +2917,8 @@ enum Depth {
                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
                 c.draw(s.image, in: CGRect(x: 0, y: 0, width: w, height: h))
             }
-            views.append(View(s: s, map: m, rgb: rgb, aspect: Double(h) / Double(w), yaw: (s.pan - mid) * .pi / 180))
+            views.append(View(s: s, map: m, rgb: rgb, aspect: Double(h) / Double(w), yaw: (s.pan - mid) * .pi / 180,
+                              person: Mask(person: s.image), face: face(s.image, m, T)))
             save(s, m)
         }
         for f in old where !kept.contains(f.lastPathComponent) { try? FileManager.default.removeItem(at: f) }
@@ -2929,8 +2952,9 @@ enum Depth {
                 for gy in stride(from: 0.04, to: 0.96, by: 0.02) {
                     for gx in stride(from: 0.02, to: 0.98, by: 0.01) {
                         let r = ray(views[k], gx, gy)
-                        guard let d = views[k].map.at(gx, gy), let q = project(views[j], r),
-                              let dj = views[j].map.at(q.0, q.1) else { continue }
+                        // Not on a person: they move between pictures, so they'd match up wrong.
+                        guard !views[k].isPerson(gx, gy), let d = views[k].map.at(gx, gy), let q = project(views[j], r),
+                              !views[j].isPerson(q.0, q.1), let dj = views[j].map.at(q.0, q.1) else { continue }
                         // How far ahead of view j a point 1 ahead of view k is.
                         let cj = cos(views[j].yaw), sj = sin(views[j].yaw)
                         p.dk.append(Double(d)); p.dj.append(Double(dj)); p.f.append(r.x * sj - r.z * cj)
@@ -2959,8 +2983,12 @@ enum Depth {
             }
             // The overall size can't be told: pin the middle view's scale. Pull everything
             // gently towards the usual values, so a view that overlaps little can't run off.
+            // A face is about 16 cm across, so a face in a view tells how far it really is: that
+            // sets those views' scale (and the room's size). Without one, pin the middle view.
+            let faces = views.contains { $0.face != nil }
             for k in 0..<n {
-                add([2 * k], [1], A0, k == c0 ? 100 : 0.01); add([2 * k + 1], [1], B0, 0.01)
+                add([2 * k], [1], A0, k == c0 && !faces ? 100 : 0.01); add([2 * k + 1], [1], B0, 0.01)
+                if let f = views[k].face { add([2 * k, 2 * k + 1], [f.d, 1], 1 / f.z, 1) }
             }
             // Neighbouring views see much the same, so their scales shouldn't differ wildly:
             // this keeps the end views (one neighbour, next to the gap) from running off.
@@ -2982,8 +3010,12 @@ enum Depth {
         let pans = views.map(\.s.pan)
         func owner(_ az: Double) -> Int { pans.indices.min { abs(pans[$0] - az) < abs(pans[$1] - az) }! }
         var out = RoomCloud()
-        out.note = views.map { String(format: "%.0f°: %.2f/%.2f", $0.s.pan, $0.a, $0.b) }.joined(separator: ", ")
+        out.note = views.map { String(format: "%.0f°: %.2f/%.2f%@", $0.s.pan, $0.a, $0.b,
+                                      $0.face.map { String(format: " (face %.2f m)", $0.z) } ?? "") }.joined(separator: ", ")
         for (k, v) in views.enumerated() {
+            // A view of bare wall a hand away (next to the camera) has nothing for the depth
+            // model to go on: it makes up a slope that runs off for metres. Leave it out.
+            if v.s.edges.count < 20 && v.person == nil { out.blank.append(v.s.pan); continue }
             let m = v.map, w = v.s.image.width, h = v.s.image.height
             let x0 = Int(m.rect.minX.rounded(.up)), x1 = Int(m.rect.maxX) - 1
             let y0 = Int(m.rect.minY.rounded(.up)), y1 = Int(m.rect.maxY) - 1
@@ -3031,12 +3063,58 @@ enum Depth {
                     let inv = v.a * best + v.b
                     guard inv > 0.12 else { continue }
                     let p = ray(v, u, y) * Double(1 / inv)
-                    out.edgeXYZ += [Float(p.x), Float(p.y), Float(p.z)]
-                    out.edgeRGB += e.vertical ? [1, 0.25, 0.85] : [0.3, 0.9, 1]
+                    let q = p * 0.985   // just in front of the surface, so it isn't hidden in it
+                    out.edgeXYZ += [Float(q.x), Float(q.y), Float(q.z)]
+                    out.edgeRGB += e.vertical ? [1, 0.1, 0.9] : [0.1, 0.95, 1]
                 }
             }
         }
+        out.trimFar()
         return out
+    }
+
+    /// Where a person is in a picture (Vision's person segmentation), 0–1 top-left like `Map`.
+    struct Mask {
+        let m: [UInt8], w: Int, h: Int
+        init?(person img: CGImage) {
+            let req = VNGeneratePersonSegmentationRequest()
+            req.qualityLevel = .balanced
+            req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            try? VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
+            guard let pb = req.results?.first?.pixelBuffer else { return nil }
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+            w = CVPixelBufferGetWidth(pb); h = CVPixelBufferGetHeight(pb)
+            let row = CVPixelBufferGetBytesPerRow(pb), p = base.assumingMemoryBound(to: UInt8.self)
+            var m = [UInt8](repeating: 0, count: w * h)
+            for y in 0..<h { for x in 0..<w { m[y * w + x] = p[y * row + x] } }
+            guard m.contains(where: { $0 > 127 }) else { return nil }
+            self.m = m
+        }
+        func at(_ u: Double, _ v: Double) -> Bool {
+            let x = Int(u * Double(w)), y = Int(v * Double(h))
+            guard x >= 0, y >= 0, x < w, y < h else { return false }
+            return m[y * w + x] > 127
+        }
+    }
+
+    /// The biggest face in a picture: its nearness, and how far it is ahead (metres), from a
+    /// face being about 16 cm across.
+    static func face(_ img: CGImage, _ m: Map, _ T: Double) -> (d: Double, z: Double)? {
+        let req = VNDetectFaceRectanglesRequest()
+        try? VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
+        guard let f = req.results?.max(by: { $0.boundingBox.width < $1.boundingBox.width }),
+              f.boundingBox.width > 0.03 else { return nil }
+        let b = f.boundingBox   // bottom-left origin
+        var ds: [Float] = []
+        for gy in stride(from: 0.3, through: 0.7, by: 0.1) {
+            for gx in stride(from: 0.3, through: 0.7, by: 0.1) {
+                if let d = m.at(b.minX + gx * b.width, 1 - (b.minY + gy * b.height)) { ds.append(d) }
+            }
+        }
+        guard ds.count > 5 else { return nil }
+        return (Double(ds.sorted()[ds.count / 2]), 0.16 / (b.width * 2 * T))
     }
 }
 
@@ -3118,7 +3196,7 @@ struct Room3D: NSViewRepresentable {
         context.coordinator.id = cloud.id
         let scene = SCNScene()
         scene.rootNode.addChildNode(Room3D.points(cloud.xyz, cloud.rgb, size: 0.012, px: (1, 3)))
-        scene.rootNode.addChildNode(Room3D.points(cloud.edgeXYZ, cloud.edgeRGB, size: 0.02, px: (1.5, 4)))
+        scene.rootNode.addChildNode(Room3D.points(cloud.edgeXYZ, cloud.edgeRGB, size: 0.03, px: (2.5, 6)))
         let dot = SCNNode(geometry: SCNSphere(radius: 0.06))
         dot.geometry?.firstMaterial?.diffuse.contents = NSColor.systemRed
         dot.geometry?.firstMaterial?.lightingModel = .constant
@@ -3133,7 +3211,12 @@ struct Room3D: NSViewRepresentable {
         cam.camera?.zNear = 0.01
         cam.camera?.zFar = 200
         cam.camera?.fieldOfView = 60
-        cam.position = SCNVector3(0, 4, 4.5)
+        // Far enough back to see it all: the sizes come from your face, so it's in metres.
+        let rs = stride(from: 0, to: cloud.xyz.count, by: 3).map { (cloud.xyz[$0] * cloud.xyz[$0] + cloud.xyz[$0 + 2] * cloud.xyz[$0 + 2]).squareRoot() }.sorted()
+        let R = CGFloat(rs.isEmpty ? 3 : rs[rs.count * 9 / 10])
+        // Above and just behind the camera, looking the way most of the room is.
+        let back = simd_normalize(SIMD2<Float>(c.x, c.z) + SIMD2(0, 1e-3))
+        cam.position = SCNVector3(-CGFloat(back.x) * R * 0.5, R * 1.1, -CGFloat(back.y) * R * 0.5)
         cam.look(at: SCNVector3(c.x, c.y, c.z))
         scene.rootNode.addChildNode(cam)
         v.scene = scene
