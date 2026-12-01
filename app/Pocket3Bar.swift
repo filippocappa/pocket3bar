@@ -121,7 +121,6 @@ final class Model: ObservableObject {
     /// moment passes), so it doesn't jump back to the old reading and then forward again.
     var zoomSettleBy: CFTimeInterval?, rollSettleBy: CFTimeInterval?
     func letGo(zoom: Bool) {
-        if zoom { tracker.resetSize() }
         if zoom { zoomSettleBy = CACurrentMediaTime() + 2.5 } else { rollSettleBy = CACurrentMediaTime() + 2.5 }
     }
     private func settleDrafts(_ s: CamState) {
@@ -401,7 +400,6 @@ final class Model: ObservableObject {
         tracker.model = self
         tracker.pace = pace
         tracker.eyeLine = eyeLine
-        tracker.keepSize = keepSize
         tracker.gestures = gesturesOn
         tracker.onPalm = { [weak self] in Task { @MainActor in self?.onGesture?() } }
         _ = tracker.previewLayer
@@ -677,11 +675,6 @@ final class Model: ObservableObject {
         if room.scanning, scanStop == nil { scanStop = .manual }
     }
 
-    /// Keep my size: while following, zoom slowly so your face stays the size it was when
-    /// Follow me started (or when you last set the zoom yourself).
-    @Published var keepSize = UserDefaults.standard.bool(forKey: "keepSize") {
-        didSet { tracker.keepSize = keepSize; UserDefaults.standard.set(keepSize, forKey: "keepSize") }
-    }
 
     /// Joystick: (x, y) in -1...1, right and up positive. Sends a pan/tilt speed, renewed
     /// while the stick is held (the server eases it and stops it if it isn't renewed).
@@ -759,7 +752,6 @@ final class Model: ObservableObject {
         let from = zoomAsked.flatMap { now - $0.at < 2 ? $0.z : nil } ?? s.zoom
         let z = min(s.ranges.zoom[1], max(s.ranges.zoom[0], ((from + by) * 10).rounded() / 10))
         zoomAsked = (z, now)
-        tracker.resetSize()
         post("api/zoom", ["zoom": z])
         return z
     }
@@ -810,7 +802,7 @@ final class Model: ObservableObject {
     }
     func preset(_ i: Int, save: Bool) {
         if save { saveShot(i) }
-        else if state?.presets[String(i)] != nil { forgetAway(); tracker.resetSize(); pauseTracking(); post("api/preset/recall", ["slot": i]) }
+        else if state?.presets[String(i)] != nil { forgetAway(); pauseTracking(); post("api/preset/recall", ["slot": i]) }
     }
     func deletePreset(_ i: Int) { post("api/preset/delete", ["slot": i]) }
 
@@ -889,11 +881,11 @@ struct TrackDebug {
     var palmHeld = 0.0, palmNeeded = 1.0, gestures = false
     var aim = CGPoint(x: 0.5, y: 0.38), dead = CGRect.zero
     var ex: Double?, ey: Double?, vpan = 0.0, vtilt = 0.0
+    var yourPan = 0.0   // how fast you move across the room, °/s in pan terms
     var state = "", following = false, mirrored = false, span = ""
     var looks = 0.0, faceMs = 0.0, bodyMs: Double?, handMs: Double?
     var horizon: Double?   // degrees, Vision's guess; positive = rises to the right
     var edges: [Edge] = [], lean: Double?, leanCount = 0, edgeMs: Double?   // from vertical edges
-    var size: String?   // keep my size
 }
 
 final class DebugFeed: ObservableObject {
@@ -996,6 +988,11 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     // Lost for good (no face, no body, the edge search over): once, turn back to where they
     // were last seen (the server keeps that spot, from `api/seen` once a second).
     private var lostAt: Double?, refindAt = 0.0, lastSeenSent = 0.0
+    // Where you're heading: how fast you move across the room (°/s, the same way round as a
+    // pan speed), from where you are in the picture plus how the camera turned meanwhile.
+    // Followed with, and kept going with for a moment when you're lost.
+    private var yourPan = 0.0, lastSpot: (off: Double, at: Double, cam: Double, face: Bool)?
+    private var heading = false   // the current search follows where you were heading
     private var lastAim = CGPoint(x: 0.5, y: 0.38), lastVpan = 0.0, sent = (pan: 0.0, tilt: 0.0)
     private let EASE = 0.12   // s: how quickly the gimbal changes speed for the tracker
     // Debug window: everything it found, about 12 times a second. Costs nothing when closed.
@@ -1019,18 +1016,11 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var onProblem: ((String?) -> Void)?    // nil = video is flowing
 
     // shared with the capture queue
-    var mode: TrackMode = .off { didSet { if mode != oldValue { resetSize() } } }
+    var mode: TrackMode = .off
     /// Portrait video from the Pocket 3 (its screen turned vertical), for click to point.
     private(set) var portraitVideo = true
     /// +1 if pan+ moves the picture's content left (turns right), -1 if it turned out flipped.
     var panDirection: Double { panSign }
-    // Keep my size: the face height (fraction of the picture) to keep, and the zoom it asks.
-    var keepSize = false
-    private var sizeTarget: Double?, sizeFrom = 0.0, sizing = false, sizeOff: Double?, lastSizeAsk = 0.0
-    /// Take the face size afresh in a moment (Follow me started, or someone set the zoom).
-    func resetSize() {
-        queue.async { self.sizeTarget = nil; self.sizing = false; self.sizeOff = nil; self.sizeFrom = CACurrentMediaTime() + 1.5 }
-    }
     var pace: Double = 3
     var zoom: Double = 1
 
@@ -1411,14 +1401,10 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             lastSeen = now
             lastFaceBox = f; lastFaceAt = now
             lostAt = nil
+            noteMotion(e, face: true, now)
             if mode == .on, now - lastSeenSent >= 1 { lastSeenSent = now; tellSeen(e) }
         } else if now - lastSeen > 0.8, eyes != nil {
-            if mode == .on { lostAt = now }
-            // Gone. If they left at the side, they're probably just past it: keep turning
-            // that way for a moment (at least 15°/s) to find them again.
-            if mode == .on, abs(lastAim.x - 0.5) > 0.25, lastVpan != 0 {
-                search = ((lastVpan < 0 ? -1 : 1) * max(abs(lastVpan), 15), now + 1.5)
-            }
+            if mode == .on { lostAt = now; lookOn(now) }
             face = nil; eyes = nil
         }
 
@@ -1442,9 +1428,14 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 let p = CGPoint(x: o.boundingBox.midX, y: 1 - o.boundingBox.maxY)
                 body = body.map { CGPoint(x: $0.x + (p.x - $0.x) * 0.5, y: p.y) } ?? p
                 bodySeen = now
+                noteMotion(body!, face: false, now)
             }
         }
-        if seen != nil || now - bodySeen > 0.6 { body = nil }
+        if seen != nil || now - bodySeen > 0.6 {
+            // Their body went out of sight too: keep on the way they were heading.
+            if seen == nil, body != nil, mode == .on { lookOn(now) }
+            body = nil
+        }
         if seen != nil { dbg.bodies = []; dbg.bodyMs = nil }
 
         var state: String
@@ -1452,7 +1443,6 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if let e = eyes {
                 search = nil
                 checkDirection(now); step(now, aim: e, face: true, fresh: seen != nil)
-                if seen != nil { keepMySize(now) }
                 state = seen != nil ? "Following your face" : "Face missed for a moment: keeping on"
             } else if let b = body {
                 search = nil
@@ -1460,7 +1450,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 state = "Face turned away: following your body"
             } else if let s = search, now < s.until {
                 searchStep(now, s.vpan)
-                state = "Lost at the edge: looking " + ((s.vpan > 0) == (panSign > 0) ? "right" : "left")
+                let way = (s.vpan > 0) == (panSign > 0) ? "right" : "left"
+                state = heading ? String(format: "Lost: going on %@ the way you were heading (%.0f°/s)", way, abs(s.vpan))
+                                : "Lost at the edge: looking " + way
             } else {
                 search = nil
                 glideStop()
@@ -1675,7 +1667,9 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let boost = { (d: Double) in 1 + max(0, abs(d) - 0.25) * 3 }
         let lim = { (x: Double, k: Double) in max(-vmax * k, min(vmax * k, x)) }
         let bx = boost(ex), by = boost(ey)
-        let vpan = movingX ? panSign * lim(ex * (spanX / zoom) * gain * bx, bx) : 0
+        // Plus part of how fast you're moving, so it keeps pace instead of always catching up.
+        let ahead = abs(yourPan) > 6 ? yourPan * 0.5 : 0
+        let vpan = movingX ? lim(panSign * ex * (spanX / zoom) * gain * bx + ahead, bx) : 0
         let vtilt = movingY ? lim(-ey * (spanY / zoom) * gain * by, by) : 0
         if vpan == 0 && vtilt == 0 && !gliding { return }
         gliding = vpan != 0 || vtilt != 0
@@ -1687,30 +1681,35 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         API.send("api/glide", ["pan": vpan, "tilt": vtilt, "ease": EASE]) { [weak self] in self?.queue.async { self?.busy = false } }
     }
 
-    /// Keep my size: if the face has been more than 15% bigger or smaller than its size when
-    /// Follow me started for a second, zoom towards it in small steps (0.1× every half second,
-    /// 1–2.5×) until it's within 5%. Slow on purpose: a zoom that chases every lean is
-    /// tiring to watch.
-    private func keepMySize(_ now: Double) {
-        guard keepSize, let f = face, now >= sizeFrom else { return }
-        let h = Double(f.height)
-        guard let target = sizeTarget else { sizeTarget = h; return }
-        let want = min(2.5, max(1, zoom * target / h))
-        let off = abs(want - zoom) / zoom
-        if debugOn { dbg.size = String(format: "face %.2f, keeping %.2f%@", h, target, sizing ? String(format: ", zooming to %.1f×", want) : "") }
-        if sizing ? off < 0.05 : off < 0.15 { sizing = false; sizeOff = nil; return }
-        if !sizing {
-            if sizeOff == nil { sizeOff = now }
-            guard now - sizeOff! >= 1 else { return }
-            sizing = true
-            debugLog(String(format: "keep my size: face %.2f, wanted %.2f: zoom %.1f× → %.1f×", h, target, zoom, want))
+    /// How fast you move across the room: your spot's angle off the middle changed by d in
+    /// dt while the camera turned at about `cam`, so you moved cam + d/dt. Smoothed over
+    /// about a third of a second; a new sighting after a gap starts again from still.
+    private func noteMotion(_ p: CGPoint, face: Bool, _ now: Double) {
+        let t = Lens.picture(portrait: portraitVideo), z = max(1, zoom)
+        let off = atan((Double(p.x) - 0.5) * 2 * t.x / z) * 180 / .pi * panSign
+        if let l = lastSpot, l.face == face, now - l.at > 0.03, now - l.at < 0.5 {
+            let r = (l.cam + sent.pan) / 2 + (off - l.off) / (now - l.at)
+            yourPan = max(-90, min(90, yourPan + (r - yourPan) * min(1, (now - l.at) / 0.35)))
+        } else if lastSpot.map({ now - $0.at >= 0.5 }) ?? true {
+            yourPan = 0
         }
-        guard now - lastSizeAsk >= 0.5 else { return }
-        lastSizeAsk = now
-        let next = ((zoom + max(-0.1, min(0.1, want - zoom))) * 100).rounded() / 100
-        guard abs(next - zoom) >= 0.01 else { sizing = false; return }
-        zoom = next   // until the camera reports it
-        API.send("api/zoom", ["zoom": next])
+        lastSpot = (off, now, sent.pan, face)
+        if debugOn { dbg.yourPan = yourPan }
+    }
+
+    /// Lost: if you were moving across the room, keep turning the way you were heading at
+    /// your speed for a moment; if you left at the side, keep turning that way (at least
+    /// 15°/s). After that, `lostAt` turns back to where you were last seen.
+    private func lookOn(_ now: Double) {
+        let vmax = 15 + pace * 12
+        if abs(yourPan) > 8 {
+            heading = true
+            search = ((yourPan < 0 ? -1 : 1) * min(vmax, max(abs(yourPan), 15)), now + 1.5)
+            debugLog(String(format: "Follow me: lost you while you moved %.0f°/s, going on that way", yourPan))
+        } else if abs(lastAim.x - 0.5) > 0.25, lastVpan != 0 {
+            heading = false
+            search = ((lastVpan < 0 ? -1 : 1) * max(abs(lastVpan), 15), now + 1.5)
+        }
     }
 
     /// Tell the server how far off the middle the person is (degrees), so it knows where they
@@ -2344,9 +2343,6 @@ struct SettingsPage: View {
                     ends("Eye line", $m.eyeLine, 0.33...0.50, "Higher", "Middle",
                          "Where Follow me keeps your eyes in the picture. Higher is the classic portrait look; towards the middle is easier to stay in.",
                          step: 0.01)
-                    toggle("Keep my size", $m.keepSize)
-                    Text("While following, zooms slowly so your face stays the size it was when Follow me started, when you lean back or come closer. Setting the zoom yourself sets the new size.")
-                        .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             card {
@@ -2812,9 +2808,10 @@ struct DebugView: View {
                     row("off target x", d.ex.map { String(format: "%+.2f", $0) } ?? "–")
                     row("off target y", d.ey.map { String(format: "%+.2f", $0) } ?? "–")
                     row("speed sent", String(format: "pan %.1f°/s  tilt %.1f°/s", d.vpan, d.vtilt))
+                    row("you're moving", abs(d.yourPan) < 3 ? "still" : String(format: "%.0f°/s %@", abs(d.yourPan),
+                                                                               (d.yourPan > 0) == (m.tracker.panDirection > 0) ? "right" : "left"))
                     row("looks", String(format: "%.0f a second, %.0f ms each", d.looks, d.faceMs))
                     if let b = d.bodyMs { row("body look", String(format: "%.0f ms, %d found", b, d.bodies.count)) }
-                    row("keep my size", m.keepSize ? (d.size ?? "waiting for Follow me") : "off (Settings)")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Camera").font(.system(size: 11, weight: .semibold))
