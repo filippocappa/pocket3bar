@@ -751,6 +751,13 @@ final class Model: ObservableObject {
     var onHotkeysChange: (() -> Void)?
 
     /// Straight ahead, camera level, horizon at the setting Find the horizon found.
+    /// Your eye says a different setting is straight (the measurement is good to about a
+    /// degree, and a room's own lines aren't always true): keep it as level from now on.
+    func useAsLevel(_ r: Int) {
+        debugLog("level set by hand: \(r)° (was \(levelRoll)°)")
+        levelRoll = r
+        rollDraft = Double(r); letGo(zoom: false); post("api/roll", ["roll": r])
+    }
     func recentre() { debugLog("level: straight ahead, horizon \(levelRoll)°"); forgetAway(); start("level"); pauseTracking(); post("api/recentre", ["roll": levelRoll]) }
     /// Double-click on the joystick, like on the Pocket itself. Waits a moment so the
     /// joystick's last glide reaches the server before the move.
@@ -2086,6 +2093,10 @@ struct PanelView: View {
                                    debugLog("tilt horizon: \(Int(m.rollDraft ?? s.roll) - m.levelRoll)° from level (camera \(Int(m.rollDraft ?? s.roll))°)")
                                    m.letGo(zoom: false); m.rollLast = nil; m.rollSnapped = false } })
                 }
+                .contextMenu {
+                    Button("Use this as level") { m.useAsLevel(r) }.disabled(off == 0)
+                    if m.levelRoll != 0 { Button("Level is 0° on the camera") { m.useAsLevel(0) } }
+                }
             }
             .padding(.trailing, 8)
         }
@@ -2719,12 +2730,14 @@ struct DebugView: View {
                             m.levelRoll = 0
                             m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0])
                         }
+                        Button("Use this as level") { if let r = m.state?.roll { m.useAsLevel(Int(r)) } }
+                            .disabled(m.state.map { Int($0.roll) == m.levelRoll } ?? true)
                     }.controlSize(.small).disabled(m.levelling != nil)
                     Button("Room view…") { m.onOpenRoom?() }.controlSize(.small)
                     if let r = m.levelResult {
                         Text(r).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text("With Level grid on: magenta lines are the vertical edges it found (door frames, furniture, corners), and the dashed magenta line is a true vertical as the camera sees it. Vertical edges stay vertical wherever the camera points, unlike horizontal ones, which slant with perspective. Cyan: Vision's own horizon guess, for comparison. Find the horizon zooms out, focuses far, looks ahead and a little either side with the camera level, and straightens the horizon until it's within half a degree. Re-centre points straight ahead and goes back to that setting; Reset to 0° forgets it.")
+                    Text("With Level grid on: magenta lines are the vertical edges it found (door frames, furniture, corners), and the dashed magenta line is a true vertical as the camera sees it. Vertical edges stay vertical wherever the camera points, unlike horizontal ones, which slant with perspective. Cyan: Vision's own horizon guess, for comparison. Find the horizon zooms out, focuses far, looks ahead and a little either side with the camera level, and straightens the horizon until it's within half a degree. Re-centre points straight ahead and goes back to that setting; Reset to 0° forgets it; Use this as level keeps the current setting instead (also by right-clicking Tilt horizon in the menu).")
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 VStack(alignment: .leading, spacing: 4) {

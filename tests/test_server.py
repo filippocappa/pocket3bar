@@ -105,7 +105,7 @@ class GimbalTest(CameraTest):
     def test_focus_far_then_back_to_auto(self):
         server.handle("/api/focus", {"far": True})
         self.assertEqual(server.get("81", server.AUTOFOCUS, 1), b"\x00")
-        self.assertEqual(server.get("81", server.FOCUS, 2), b"\x00\x00")
+        self.assertEqual(server.get("81", server.FOCUS, 2), server.get("83", server.FOCUS, 2))   # the far end
         server.handle("/api/focus", {"auto": True})
         self.assertEqual(server.get("81", server.AUTOFOCUS, 1), b"\x01")
         self.assertEqual(server.get("81", server.FOCUS, 2), (800).to_bytes(2, "little"))   # where it was

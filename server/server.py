@@ -34,7 +34,7 @@ PORT = int(os.environ.get("PORT", "8765"))
 
 CT, XU = 1, 6                    # camera terminal / extension unit entity ids
 ZOOM, PANTILT, ROLL = 11, 13, 15  # UVC selectors
-FOCUS, AUTOFOCUS = 6, 8           # focus position (0 = far, 4095 = close on the Pocket 3), autofocus on/off
+FOCUS, AUTOFOCUS = 6, 8           # focus distance (about mm, as UVC defines it: 0 = closest, max = far), autofocus on/off
 ARCSEC = 3600
 # Pan covers the whole range the camera reports (-35 to 215 on firmware 0504), so one
 # move can swing between front (about 0) and selfie (about 180).
@@ -448,7 +448,8 @@ def handle(path, body):
             if focus_before is None:
                 focus_before = get("81", FOCUS, 2)
             set_ctrl(AUTOFOCUS, b"\x00")
-            set_ctrl(FOCUS, struct.pack("<H", 0))
+            # The far end is the largest value (autofocus on a face 70 cm away reads ~790).
+            set_ctrl(FOCUS, get("83", FOCUS, 2))
         else:
             if focus_before is not None:
                 set_ctrl(FOCUS, focus_before)
