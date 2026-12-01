@@ -2642,6 +2642,17 @@ struct RoomCloud {
     var edgeXYZ: [Float] = [], edgeRGB: [Float] = []
     var note = ""
     var floor: Float = 0   // how far below the camera the floor is (metres), 0 if not seen
+    var viewTilt: [Float] = []   // per view: how far up it looked (degrees)
+    /// The roof: flat planes running along one of the box's axes. Along the other axis `t`, each
+    /// is y = h + k·t, and the roof is the lowest of them (one slope, or two meeting at a ridge).
+    struct Roof {
+        let c: Float, s: Float, axis: Int, planes: [(k: Float, h: Float)]
+        func t(_ x: Float, _ z: Float) -> Float { axis == 0 ? x * c + z * s : -x * s + z * c }
+        func y(_ x: Float, _ z: Float) -> Float { let t = t(x, z); return planes.map { $0.h + $0.k * t }.min()! }
+        /// Where along `t` the two planes meet, if there are two.
+        var ridge: Float? { planes.count == 2 ? (planes[1].h - planes[0].h) / (planes[0].k - planes[1].k) : nil }
+    }
+    var roof: Roof? = nil
     var bottom: Float = 0  // y of the outline's floor
     /// A place where a wall steps back (a door niche): on which side of the box, from where to
     /// where along it, and how deep.
@@ -2651,7 +2662,9 @@ struct RoomCloud {
     var floorRects: [[SIMD2<Float>]] = []   // the floor: the box, then one per recess
     /// A wall or a piece of floor, with the pictures painted onto it. Corners in order: the
     /// image's top left, top right, bottom right, bottom left.
-    struct Surface { let corners: [SIMD3<Float>], inward: SIMD3<Float>, image: CGImage? }
+    /// `shape`: the part of that rectangle that's really there (a wall under a sloping roof),
+    /// corners in order round it. `ceiling`: shown with the ceiling.
+    struct Surface { let corners: [SIMD3<Float>], inward: SIMD3<Float>, image: CGImage?, shape: [SIMD3<Float>], ceiling: Bool }
     var surfaces: [Surface] = []
     var count: Int { xyz.count / 3 }
     var edgeCount: Int { edgeXYZ.count / 3 }
@@ -3276,6 +3289,7 @@ enum Depth {
         for i in stride(from: 0, to: out.xyz.count, by: 3 * 4) where wallish[i / 3] {
             plan.append((out.xyz[i], out.xyz[i + 2], Int(out.view[i / 3])))
         }
+        out.viewTilt = views.map { Float($0.s.tilt) }
         let layout = squareUp(&out, wallish, floor: floorH.map { Float($0) })
         out.note += "; " + layout
         if let h = floorH {
@@ -3289,10 +3303,10 @@ enum Depth {
         // there (its depth agrees, and it isn't you): so the wall behind you comes from a
         // picture you weren't in. What no view saw takes the surface's usual colour.
         var painted: [String] = []
-        func paint(_ p: [SIMD3<Float>], inward: SIMD3<Float>, name: String) -> RoomCloud.Surface {
+        func paint(_ p: [SIMD3<Float>], inward: SIMD3<Float>, name: String, shape: [SIMD3<Float>]? = nil) -> RoomCloud.Surface {
             // The floor is seen at a slant, where the model's depth is at its worst: there a level
             // spot within 50% will do (the desk top is 2.4× nearer than the floor under it).
-            let isFloor = inward.y > 0.5
+            let isFloor = inward.y > 0.5, level = abs(inward.y) > 0.5
             let U = p[1] - p[0], V = p[3] - p[0], cm: Float = 0.015
             let W = max(2, min(500, Int(simd_length(U) / cm))), H = max(2, min(500, Int(simd_length(V) / cm)))
             var px = [UInt8](repeating: 255, count: W * H * 4), got = [Bool](repeating: false, count: W * H)
@@ -3306,7 +3320,7 @@ enum Depth {
                         let d = simd_dot(rn, v.fwd)
                         guard d > 0.45, d > (pick?.d ?? 0), let (u, y) = project(v, r, margin: 0.01) else { continue }
                         guard !v.isPerson(u, y) else { why = max(why, 1); continue }
-                        if isFloor, d > (any?.d ?? 0) { any = (k, d, u, y) }
+                        if level, d > (any?.d ?? 0) { any = (k, d, u, y) }
                         guard let inv = v.inv(u, y) else { why = max(why, 2); continue }
                         let off = abs(simd_dot(r, v.fwd) * Double(inv) - 1)
                         if off < 0.5, d > (any?.d ?? 0) { any = (k, d, u, y) }
@@ -3315,7 +3329,8 @@ enum Depth {
                     }
                     if pick == nil { whyNot[why] += 1 }
                     // Nothing saw the surface itself here: on the floor, then what's on it (the
-                    // bed, say), as in a panorama; on a wall, what's nearly where the wall is
+                    // bed, say), as in a panorama, and on the roof the beams under it; on a
+                    // wall, what's nearly where the wall is
                     // (the model bends walls close by). Never a picture with you in it.
                     guard let c = pick ?? any else { continue }
                     let v = views[c.v], w = v.s.image.width, h = v.s.image.height
@@ -3335,11 +3350,13 @@ enum Depth {
             }
             painted.append(String(format: "%@ %.0f%% seen bare, %.0f%% painted", name, 100 * Float(W * H - whyNot.reduce(0, +)) / Float(W * H),
                                   100 * Float(got.filter { $0 }.count) / Float(W * H)))
-            return RoomCloud.Surface(corners: p, inward: inward, image: img)
+            return RoomCloud.Surface(corners: p, inward: inward, image: img, shape: shape ?? p, ceiling: inward.y < -0.5)
         }
         let ol = out.outline
         if ol.count >= 4 {
-            let y0 = out.bottom - 0.01, y1 = max(out.top, y0 + 1)
+            let y0 = out.bottom - 0.01
+            // As in squareUp: the roof, never under 30 cm above the camera.
+            func roofY(_ q: SIMD2<Float>) -> Float { out.roof.map { max(0.3, $0.y(q.x, q.y)) } ?? max(out.top, y0 + 1) }
             // Which way round the outline goes, so each wall knows which side is the room.
             var area: Float = 0
             for k in ol.indices { let a = ol[k], b = ol[(k + 1) % ol.count]; area += a.x * b.y - b.x * a.y }
@@ -3348,13 +3365,45 @@ enum Depth {
                 guard simd_length(d) > 0.02 else { continue }
                 let n2 = simd_normalize(area > 0 ? SIMD2(-d.y, d.x) : SIMD2(d.y, -d.x))
                 let A = a - n2 * 0.02, B = b - n2 * 0.02   // just behind the points on it
+                // Its top runs under the roof: up to the ridge and down again if it crosses it.
+                var tops = [(A, roofY(A))]
+                if let r = out.roof, let m = r.ridge {
+                    let ta = r.t(A.x, A.y), tb = r.t(B.x, B.y)
+                    if (ta - m) * (tb - m) < 0 { let R = A + (B - A) * ((m - ta) / (tb - ta)); tops.append((R, roofY(R))) }
+                }
+                tops.append((B, roofY(B)))
+                let y1 = tops.map(\.1).max()!
+                let shape = [SIMD3(A.x, y0, A.y), SIMD3(B.x, y0, B.y)] + tops.reversed().map { SIMD3($0.0.x, $0.1, $0.0.y) }
                 out.surfaces.append(paint([SIMD3(A.x, y1, A.y), SIMD3(B.x, y1, B.y), SIMD3(B.x, y0, B.y), SIMD3(A.x, y0, A.y)],
-                                          inward: SIMD3(n2.x, 0, n2.y), name: "wall\(k)"))
+                                          inward: SIMD3(n2.x, 0, n2.y), name: "wall\(k)", shape: shape))
             }
             for (k, r) in out.floorRects.enumerated() where r.count == 4 {
                 out.surfaces.append(paint(r.map { SIMD3($0.x, y0, $0.y) }, inward: SIMD3(0, 1, 0), name: "floor\(k)"))
             }
-            debugLog("room 3D surfaces (pictures saved as wallN/floorN.png): " + painted.joined(separator: ", "))
+            // The roof over each piece of floor, in two where the ridge crosses it. Each piece is
+            // flat, so its picture fits it.
+            if let roof = out.roof {
+                var n = 0
+                for r in out.floorRects where r.count == 4 {
+                    let ts = r.map { roof.t($0.x, $0.y) }, tlo = ts.min()!, thi = ts.max()!
+                    // The rectangle's other axis, from its corners.
+                    let us = r.map { roof.axis == 0 ? -$0.x * roof.s + $0.y * roof.c : $0.x * roof.c + $0.y * roof.s }, ulo = us.min()!, uhi = us.max()!
+                    var cuts = [tlo, thi]
+                    if let m = roof.ridge, m > tlo + 0.02, m < thi - 0.02 { cuts = [tlo, m, thi] }
+                    for j in 0..<(cuts.count - 1) {
+                        func world(_ t: Float, _ u: Float) -> SIMD2<Float> {
+                            let (qa, qb) = roof.axis == 0 ? (t, u) : (u, t)
+                            return SIMD2(qa * roof.c - qb * roof.s, qa * roof.s + qb * roof.c)
+                        }
+                        let q = [world(cuts[j], ulo), world(cuts[j + 1], ulo), world(cuts[j + 1], uhi), world(cuts[j], uhi)]
+                        let p = q.map { SIMD3($0.x, roofY($0) + 0.02, $0.y) }
+                        var nrm = simd_normalize(simd_cross(p[1] - p[0], p[3] - p[0]))
+                        if nrm.y > 0 { nrm = -nrm }
+                        out.surfaces.append(paint(p, inward: nrm, name: "roof\(n)")); n += 1
+                    }
+                }
+            }
+            debugLog("room 3D surfaces (pictures saved as wallN/floorN/roofN.png): " + painted.joined(separator: ", "))
         }
         return out
     }
@@ -3640,6 +3689,69 @@ enum Depth {
         }
         out.outline = poly.map(back)
         out.floorRects.insert(corners, at: 0)
+        // 4c. The roof. Along one axis the ceiling's height stays the same and along the other
+        //     it rises in a straight line, or rises and falls again past a ridge. Per 20 cm
+        //     along each axis, the middle height of the ceiling points (the beams under it are
+        //     the fewer); then one straight line, or two meeting at a ridge, whichever fits.
+        var roofNote = "no roof found"
+        if hasCeil {
+            var bestFit: (gain: Float, axis: Int, planes: [(k: Float, h: Float)], err: Float)? = nil
+            for ax in 0..<2 {
+                let (lo, hi) = ax == 0 ? (-wall[1], wall[0]) : (-wall[3], wall[2])
+                let bw: Float = 0.2, nb = Int((hi - lo) / bw) + 1
+                var ys = [[Float]](repeating: [], count: nb)
+                for i in stride(from: 0, to: out.count, by: 2) where out.ceil[i] {
+                    let q = SIMD2(out.xyz[3 * i] * c + out.xyz[3 * i + 2] * s, -out.xyz[3 * i] * s + out.xyz[3 * i + 2] * c)
+                    let t = q[ax]
+                    // Not right by a wall, where the wall's top and the roof mix.
+                    guard t > lo + 0.25, t < hi - 0.25 else { continue }
+                    ys[Int((t - lo) / bw)].append(out.xyz[3 * i + 1])
+                }
+                let pts: [(t: Float, y: Float, w: Float)] = ys.indices.compactMap { b in
+                    ys[b].count >= 150 ? (lo + (Float(b) + 0.5) * bw, ys[b].sorted()[ys[b].count / 2], Float(min(ys[b].count, 2000))) : nil
+                }
+                guard pts.count >= 6 else { continue }
+                func fit(_ p: ArraySlice<(t: Float, y: Float, w: Float)>) -> (k: Float, h: Float, sse: Float)? {
+                    guard p.count >= 3 else { return nil }
+                    var sw: Float = 0, st: Float = 0, sy: Float = 0, stt: Float = 0, sty: Float = 0
+                    for q in p { sw += q.w; st += q.w * q.t; sy += q.w * q.y; stt += q.w * q.t * q.t; sty += q.w * q.t * q.y }
+                    let den = sw * stt - st * st
+                    guard abs(den) > 1e-6 else { return nil }
+                    let k = (sw * sty - st * sy) / den, h = (sy - k * st) / sw
+                    return (k, h, p.reduce(0) { $0 + $1.w * ($1.y - h - k * $1.t) * ($1.y - h - k * $1.t) })
+                }
+                let W = pts.reduce(0) { $0 + $1.w }, mean = pts.reduce(0) { $0 + $1.w * $1.y } / W
+                let total = pts.reduce(0) { $0 + $1.w * ($1.y - mean) * ($1.y - mean) } / W
+                guard let one = fit(pts[...]) else { continue }
+                var model = (planes: [(k: one.k, h: one.h)], err: one.sse / W)
+                // Two planes only if they fit much better, rise to a ridge and fall past it.
+                for m in 3...(pts.count - 3) {
+                    guard let l = fit(pts[..<m]), let r = fit(pts[m...]), l.k > 0.05, r.k < -0.05 else { continue }
+                    let err = (l.sse + r.sse) / W
+                    if err < 0.5 * model.err { model = ([(l.k, l.h), (r.k, r.h)], err) }
+                }
+                let gain = total - model.err   // how much of the up and down it explains
+                if gain > (bestFit?.gain ?? 0) { bestFit = (gain, ax, model.planes, model.err) }
+            }
+            // Barely any slope (under 10 cm either way): a flat ceiling at the middle height.
+            if let f = bestFit, f.gain > 0.01 {
+                out.roof = RoomCloud.Roof(c: c, s: s, axis: f.axis, planes: f.planes)
+                roofNote = "roof sloping along " + (f.axis == 0 ? "a" : "b") + ": " + f.planes.map {
+                    String(format: "%.0f°", atan(abs($0.k)) * 180 / .pi)
+                }.joined(separator: " and ") + (out.roof?.ridge.map { String(format: ", ridge at %.1f m", $0) } ?? "")
+                    + String(format: " (off by %.0f cm)", f.err.squareRoot() * 100)
+            } else {
+                let ys = (0..<out.count).filter { out.ceil[$0] }.map { out.xyz[3 * $0 + 1] }.sorted()
+                if ys.count > 200 {
+                    out.roof = RoomCloud.Roof(c: c, s: s, axis: 0, planes: [(0, ys[ys.count / 2])])
+                    roofNote = String(format: "flat ceiling %.2f m above the camera", ys[ys.count / 2])
+                }
+            }
+        }
+        let roof = out.roof
+        // The roof starts no lower than 30 cm above the camera: below that it's no roof.
+        func roofY(_ x: Float, _ z: Float) -> Float { roof.map { max(0.3, $0.y(x, z)) } ?? y1 }
+
         // 5. Nothing outside the room: what's beyond a wall goes onto it, and nothing below the
         //    floor. An upright surface facing along a wall and within 30 cm of it is that wall
         //    (or a door or picture on it), so it goes onto it, flat: no thick or wavy walls.
@@ -3673,6 +3785,8 @@ enum Depth {
                 }
             }
             if a[3 * i + 1] < y0 { a[3 * i + 1] = y0; changed = true }
+            let top = roofY(q.x * c - q.y * s, q.x * s + q.y * c)
+            if a[3 * i + 1] > top { a[3 * i + 1] = top; changed = true }
             if changed { a[3 * i] = q.x * c - q.y * s; a[3 * i + 2] = q.x * s + q.y * c }
             return changed
         }
@@ -3689,17 +3803,23 @@ enum Depth {
         for k in ol.indices {
             let a = ol[k], b = ol[(k + 1) % ol.count], dashed = !seen[polySide[k]]
             line(SIMD3(a.x, y0, a.y), SIMD3(b.x, y0, b.y), dashed: dashed)
-            line(SIMD3(a.x, y1, a.y), SIMD3(b.x, y1, b.y), dashed: dashed)
-            line(SIMD3(a.x, y0, a.y), SIMD3(a.x, y1, a.y), dashed: false)
+            // Along the top, under the roof: a point at a time, so it bends over a ridge.
+            let n = max(2, Int(simd_distance(a, b) / 0.01))
+            for j in 0...n where !dashed || (j / 6) % 2 == 0 {
+                let v = a + (b - a) * Float(j) / Float(n)
+                out.edgeXYZ += [v.x, roofY(v.x, v.y), v.y]; out.edgeRGB += [1, 0.85, 0.1]
+            }
+            line(SIMD3(a.x, y0, a.y), SIMD3(a.x, roofY(a.x, a.y), a.y), dashed: false)
         }
+        out.top = ol.map { roofY($0.x, $0.y) }.max() ?? y1
         let size = (wall[0] + wall[1], wall[2] + wall[3])
         debugLog("room 3D past the walls (tenths past, per 10 cm): " + profile.joined(separator: " | "))
-        return String(format: "box %.1f × %.1f m turned %.1f° (walls alone say %.1f°, %.0f m of level lines), sides seen %@, on lines %@, by corners %@ (%d corners), %d/360 directions on the box, %d%% of points put on it%@, recesses: %@",
+        return String(format: "box %.1f × %.1f m turned %.1f° (walls alone say %.1f°, %.0f m of level lines), sides seen %@, on lines %@, by corners %@ (%d corners), %d/360 directions on the box, %d%% of points put on it%@, recesses: %@, %@",
                       size.0, size.1, best.deg, wallsSay, lineLen, seen.map { $0 ? "y" : "n" }.joined(),
                       snapped.map { $0 ? "y" : "n" }.joined(), byCorner.map { $0 ? "y" : "n" }.joined(),
                       cornerAt.compactMap { $0 }.count, known.count, 100 * moved / max(1, out.count),
                       moves.isEmpty ? "" : " (walls moved: " + moves.joined(separator: ", ") + ")",
-                      notches.isEmpty ? "none" : notches.map { String(format: "%@ %.1f…%.1f m, %.0f cm deep", ["+a", "-a", "+b", "-b"][$0.side], $0.from, $0.to, $0.depth * 100) }.joined(separator: "; "))
+                      notches.isEmpty ? "none" : notches.map { String(format: "%@ %.1f…%.1f m, %.0f cm deep", ["+a", "-a", "+b", "-b"][$0.side], $0.from, $0.to, $0.depth * 100) }.joined(separator: " and "), roofNote)
     }
 
     /// The room from above (only what's above the camera, so walls rather than furniture),
@@ -3878,7 +3998,10 @@ struct Room3D: NSViewRepresentable {
         context.coordinator.ceiling = ceiling
         scene.rootNode.addChildNode(ceiling)
         scene.rootNode.addChildNode(Room3D.points(cloud.edgeXYZ, cloud.edgeRGB, size: 0.03, px: (2.5, 6)))
-        if !cloud.surfaces.isEmpty { scene.rootNode.addChildNode(Room3D.shell(cloud)) }
+        if !cloud.surfaces.isEmpty {
+            scene.rootNode.addChildNode(Room3D.shell(cloud, ceiling: false))
+            ceiling.addChildNode(Room3D.shell(cloud, ceiling: true))
+        }
         let dot = SCNNode(geometry: SCNSphere(radius: 0.06))
         dot.geometry?.firstMaterial?.diffuse.contents = NSColor.systemRed
         dot.geometry?.firstMaterial?.lightingModel = .constant
@@ -3921,15 +4044,19 @@ struct Room3D: NSViewRepresentable {
     /// The room's walls and floor as plain surfaces just behind the points, so what the camera
     /// couldn't see (behind a person, under the desk) is still wall. Each faces into the room
     /// only: from outside you look straight through it.
-    static func shell(_ cloud: RoomCloud) -> SCNNode {
+    static func shell(_ cloud: RoomCloud, ceiling: Bool) -> SCNNode {
         let node = SCNNode()
-        for s in cloud.surfaces where s.corners.count == 4 {
-            var v = s.corners, uv = [CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 0), CGPoint(x: 1, y: 1), CGPoint(x: 0, y: 1)]
+        for s in cloud.surfaces where s.corners.count == 4 && s.ceiling == ceiling && s.shape.count >= 3 {
+            // Where each corner of its shape is on its picture: along the rectangle's sides.
+            let c = s.corners, U = c[1] - c[0], V = c[3] - c[0]
+            var v = s.shape
+            var uv = v.map { CGPoint(x: CGFloat(simd_dot($0 - c[0], U) / simd_length_squared(U)), y: CGFloat(simd_dot($0 - c[0], V) / simd_length_squared(V))) }
             // Wound so its front is the room's side.
-            if simd_dot(simd_cross(v[1] - v[0], v[2] - v[0]), s.inward) < 0 { v = [v[0], v[3], v[2], v[1]]; uv = [uv[0], uv[3], uv[2], uv[1]] }
+            if simd_dot(simd_cross(v[1] - v[0], v[2] - v[0]), s.inward) < 0 { v.reverse(); uv.reverse() }
+            let idx = (1..<(v.count - 1)).flatMap { [Int32(0), Int32($0), Int32($0 + 1)] }
             let g = SCNGeometry(sources: [SCNGeometrySource(vertices: v.map { SCNVector3($0.x, $0.y, $0.z) }),
                                           SCNGeometrySource(textureCoordinates: uv)],
-                                elements: [SCNGeometryElement(indices: [Int32(0), 1, 2, 0, 2, 3], primitiveType: .triangles)])
+                                elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
             let m = SCNMaterial()
             m.lightingModel = .constant; m.isDoubleSided = false; m.cullMode = .back
             m.diffuse.contents = s.image ?? NSColor(white: 0.7, alpha: 1)
