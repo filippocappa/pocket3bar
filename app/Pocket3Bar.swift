@@ -815,9 +815,63 @@ struct PanelView: View {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+/// SwiftUI content that reports when its size changes, so the menu can re-fit around it.
+final class SizingHostingView<Content: View>: NSHostingView<Content> {
+    var onResize: (() -> Void)?
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        onResize?()
+    }
+}
+
+/// The menu window. It replaces NSPopover, which mis-places itself when a display is
+/// arranged above the main one: it opened under the icon, then jumped ~1,600 pt up onto
+/// the other display, mostly off-screen. This one is positioned by hand (see `place`).
+final class MenuPanel: NSPanel {
+    var onCancel: (() -> Void)?
+
+    init(content: NSView) {
+        super.init(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: true)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        level = .popUpMenu
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        isReleasedWhenClosed = false
+        // Panels hide themselves when the app deactivates, before we hear about it; then the
+        // app thought the menu was still open and kept the preview camera on. We hide it.
+        hidesOnDeactivate = false
+        let radius: CGFloat = 10
+        let bg = NSVisualEffectView()
+        bg.material = .popover
+        bg.blendingMode = .behindWindow
+        bg.state = .active
+        bg.maskImage = NSImage(size: NSSize(width: 2 * radius + 1, height: 2 * radius + 1), flipped: false) { r in
+            NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        bg.maskImage?.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        bg.maskImage?.resizingMode = .stretch
+        content.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: bg.topAnchor),
+            content.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            content.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
+        ])
+        contentView = bg
+    }
+
+    override var canBecomeKey: Bool { true }   // borderless windows can't by default
+    override func cancelOperation(_ sender: Any?) { onCancel?() }   // Esc closes it
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var item: NSStatusItem!
-    let popover = NSPopover()
+    var panel: MenuPanel!
+    var hosting: SizingHostingView<PanelView>!
+    var lastHide = 0.0
     var model: Model!
 
     func applicationWillFinishLaunching(_ n: Notification) {
@@ -835,12 +889,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
         item.button?.action = #selector(toggle)
-        popover.behavior = .transient
-        popover.animates = true
-        popover.contentViewController = NSHostingController(rootView: PanelView(m: model))
-        NotificationCenter.default.addObserver(forName: NSPopover.didCloseNotification, object: popover, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.model.popoverOpen = false }
+        hosting = SizingHostingView(rootView: PanelView(m: model))
+        hosting.onResize = { [weak self] in
+            guard let self, let panel = self.panel, panel.isVisible else { return }   // nil while it's built
+            DispatchQueue.main.async { self.place() }
         }
+        panel = MenuPanel(content: hosting)
+        panel.delegate = self
+        panel.onCancel = { [weak self] in self?.hide() }
         updateIcon()
     }
 
@@ -862,14 +918,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func toggle() { popover.isShown ? popover.performClose(nil) : show() }
+    @objc func toggle() {
+        if panel.isVisible { hide() }
+        // A click on the icon first takes focus from the open menu, which closes it; don't
+        // let that same click open it again.
+        else if CACurrentMediaTime() - lastHide > 0.25 { show() }
+    }
 
     func show() {
-        guard let b = item.button, !popover.isShown else { return }
+        guard !panel.isVisible else { return }
         MainActor.assumeIsolated { model.popoverOpen = true; model.refresh() }
         NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        place()
+        panel.makeKeyAndOrderFront(nil)
     }
+
+    func hide() {
+        if panel.isVisible {
+            panel.orderOut(nil)
+            lastHide = CACurrentMediaTime()
+        }
+        MainActor.assumeIsolated { model.popoverOpen = false }   // always: this stops the preview camera
+    }
+
+    /// Put the menu under the icon, on the icon's display: left edge at the icon, slid left
+    /// only as far as needed to fit, never off-screen. The top stays put when the content
+    /// grows or shrinks.
+    func place() {
+        guard let b = item.button, let bw = b.window else { return }
+        let icon = bw.convertToScreen(b.convert(b.bounds, to: nil))
+        let screen = bw.screen ?? NSScreen.screens.first { $0.frame.intersects(icon) } ?? NSScreen.main!
+        let visible = screen.visibleFrame, margin: CGFloat = 6
+        let size = hosting.fittingSize
+        let top = min(icon.minY, visible.maxY) - 4
+        let height = min(size.height, top - visible.minY - margin)
+        let x = max(visible.minX + margin, min(icon.minX, visible.maxX - margin - size.width))
+        panel.setFrame(NSRect(x: x, y: top - height, width: size.width, height: height), display: true)
+    }
+
+    func windowDidResignKey(_ n: Notification) { hide() }   // clicked elsewhere
 
     @objc func handleURL(_ e: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
         let url = e.paramDescriptor(forKeyword: keyDirectObject)?.stringValue ?? ""
