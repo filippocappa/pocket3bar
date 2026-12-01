@@ -2634,6 +2634,9 @@ struct RoomCloud {
     var xyz: [Float] = [], rgb: [Float] = []
     var view: [UInt8] = []     // which view each point came from
     var ceil: [Bool] = []      // per point: the ceiling (shown or hidden as a whole)
+    var wallDir: [UInt8] = []  // per point: which way its surface faces from above, 0–179°, 255 if not upright
+    var vlines: [(SIMD3<Float>, SIMD3<Float>)] = []  // the vertical straight edges (corners, door frames), ends in the room
+    var top: Float = 0         // the room's outline: how high it goes (y of its top)
     var lines: [(SIMD3<Float>, SIMD3<Float>)] = []   // the straight edges that aren't vertical, ends in the room
     var box: [SIMD2<Float>] = []   // the room's outline from above (x, z), when one was found
     var edgeXYZ: [Float] = [], edgeRGB: [Float] = []
@@ -2662,6 +2665,9 @@ struct RoomCloud {
         }
         if ceil.count == count {
             ceil = stride(from: 0, to: xyz.count, by: 3).compactMap { r(xyz, $0) <= cap ? ceil[$0 / 3] : nil }
+        }
+        if wallDir.count == count {
+            wallDir = stride(from: 0, to: xyz.count, by: 3).compactMap { r(xyz, $0) <= cap ? wallDir[$0 / 3] : nil }
         }
         if let w = wallish, w.count == count {
             wallish = stride(from: 0, to: xyz.count, by: 3).compactMap { r(xyz, $0) <= cap ? w[$0 / 3] : nil }
@@ -2755,6 +2761,9 @@ enum Depth {
         var flat: [Bool] = []    // a level surface (floor, desk, bed, ceiling), from the model's normals
         var edgeOn: [Bool] = []  // a surface seen almost side-on: its depth smears out along the view
         var facesDown: [Bool] = []   // a surface facing down: the ceiling (sloping here) and beams' undersides
+        /// An upright surface: which way it faces, seen from above, in degrees 0–179 (it doesn't
+        /// say which side) with the view's own pan taken out; 255 if not upright.
+        var wallDir: [UInt8] = []
         /// At (u, v), 0–1 across the picture, top-left origin.
         func at(_ u: Double, _ v: Double) -> Float? {
             let x = Int(rect.minX + u * rect.width), y = Int(rect.minY + v * rect.height)
@@ -2800,6 +2809,7 @@ enum Depth {
         guard den > 0, scale > 0 else { return nil }
         let t = num / den
         var d = [Float](repeating: 0, count: W * H), flat = [Bool](repeating: false, count: W * H), edgeOn = flat, down = flat
+        var dir = [UInt8](repeating: 255, count: W * H)
         // Normals are x right, y down, z ahead of the camera; up in the room is −y tipped by the tilt.
         let N = nm.dataPointer.assumingMemoryBound(to: Float16.self), ns = nm.strides.map(\.intValue)
         let cp = Float(cos(pitch)), sp = Float(sin(pitch))
@@ -2811,11 +2821,18 @@ enum Depth {
             let up = -cp * ny + sp * nz
             flat[y * W + x] = abs(up) > 0.9
             down[y * W + x] = up < -0.5
+            if abs(up) < 0.3 {
+                // Ahead (x right, z back) after the tilt, as `ray` does it.
+                let z1 = -ny * sp - nz * cp
+                var deg = atan2(z1, nx) * 180 / .pi
+                if deg < 0 { deg += 180 }
+                dir[y * W + x] = UInt8(min(179, Int(deg)))
+            }
             let a = Float(xn(x)), b = Float(yn(y))
             edgeOn[y * W + x] = abs(nx * a + ny * b + nz) < 0.2 * (a * a + b * b + 1).squareRoot() * (nx * nx + ny * ny + nz * nz).squareRoot()
         } }
         var m = Map(d: d, w: W, h: H, rect: CGRect(x: -x0 * k, y: 0, width: Double(img.width) * k, height: Double(H)))
-        m.flat = flat; m.edgeOn = edgeOn; m.facesDown = down
+        m.flat = flat; m.edgeOn = edgeOn; m.facesDown = down; m.wallDir = dir
         return m
     }
 
@@ -3200,6 +3217,8 @@ enum Depth {
                     out.view.append(UInt8(k))
                     let ceiling = m.facesDown[i] && p.y > 0.2
                     out.ceil.append(ceiling)
+                    let wd = m.wallDir[i]
+                    out.wallDir.append(wd == 255 ? 255 : UInt8((Int(wd) + Int((v.yaw * 180 / .pi).rounded()) % 180 + 360) % 180))
                     wallish.append(r.y > 0.12 && !m.flat[i] && !ceiling && !v.isPerson(u, y))
                     let ci = (min(h - 1, Int(y * Double(h))) * w + min(w - 1, Int(u * Double(w)))) * 4
                     out.rgb += [Float(v.rgb[ci]) / 255, Float(v.rgb[ci + 1]) / 255, Float(v.rgb[ci + 2]) / 255]
@@ -3212,11 +3231,11 @@ enum Depth {
                 var along: [SIMD3<Float>] = []
                 defer {
                     // Its two ends, each the middle of its last quarter (single pixels are noisy).
-                    if !e.vertical, along.count >= 8 {
+                    if along.count >= 8 {
                         let q = along.count / 4
                         let a = along[..<q].reduce(SIMD3<Float>(0, 0, 0), +) / Float(q)
                         let b = along[(along.count - q)...].reduce(SIMD3<Float>(0, 0, 0), +) / Float(q)
-                        out.lines.append((a, b))
+                        if e.vertical { out.vlines.append((a, b)) } else { out.lines.append((a, b)) }
                     }
                 }
                 for t in 0...n {
@@ -3346,6 +3365,31 @@ enum Depth {
                 wall[side] = max(0.25, half.isEmpty ? 0.25 : half[half.count * 98 / 100])
             }
         }
+        // 2b. The corners: an upright edge where two walls meet. A wall with no lines along it
+        //     (bare, like the one behind the desk) goes through the corners at its ends.
+        let upright = out.vlines.compactMap { l -> (SIMD2<Float>, Float)? in
+            let h = abs(l.0.y - l.1.y), pa = SIMD2(l.0.x, l.0.z), pb = SIMD2(l.1.x, l.1.z)
+            guard h >= 0.4, simd_distance(pa, pb) < 0.25 * h else { return nil }
+            let m = (pa + pb) / 2
+            return (SIMD2(m.x * c + m.y * s, -m.x * s + m.y * c), h)
+        }
+        let cornerSides = [(0, 2), (1, 2), (1, 3), (0, 3)]
+        var cornerAt: [SIMD2<Float>?] = [nil, nil, nil, nil]
+        for (ci, (sa, sb)) in cornerSides.enumerated() where seen[sa] || seen[sb] {
+            let want = SIMD2((sa == 0 ? 1 : -1) * wall[sa], (sb == 2 ? 1 : -1) * wall[sb])
+            let near = upright.filter { simd_distance($0.0, want) < 0.45 }
+            guard near.reduce(0, { $0 + $1.1 }) >= 0.6 else { continue }
+            func mid(_ k: Int) -> Float { let v = near.map { $0.0[k] }.sorted(); return v[v.count / 2] }
+            cornerAt[ci] = SIMD2(mid(0), mid(1))
+        }
+        var byCorner = [Bool](repeating: false, count: 4)
+        for side in 0..<4 where !snapped[side] {
+            let axis = side < 2 ? 0 : 1, sign: Float = side % 2 == 0 ? 1 : -1
+            let ends = cornerSides.indices.filter { cornerSides[$0].0 == side || cornerSides[$0].1 == side }.compactMap { cornerAt[$0] }
+            guard !ends.isEmpty else { continue }
+            wall[side] = max(0.15, ends.map { sign * $0[axis] }.reduce(0, +) / Float(ends.count))
+            byCorner[side] = true
+        }
         // 3. How far the box is in each direction, and how far the points are.
         func boxDist(_ dir: SIMD2<Float>) -> (Float, Int) {
             let a = dir.x * c + dir.y * s, b = -dir.x * s + dir.y * c
@@ -3395,6 +3439,32 @@ enum Depth {
         let cornersA: [SIMD2<Float>] = [SIMD2(wall[0], wall[2]), SIMD2(-wall[1], wall[2]), SIMD2(-wall[1], -wall[3]), SIMD2(wall[0], -wall[3])]
         let corners = cornersA.map { SIMD2($0.x * c - $0.y * s, $0.x * s + $0.y * c) }
         out.box = corners
+        out.top = y1
+        // 5. Nothing outside the room: what's beyond a wall goes onto it, and nothing below the
+        //    floor. An upright surface facing along a wall and within 30 cm of it is that wall
+        //    (or a door or picture on it), so it goes onto it, flat: no thick or wavy walls.
+        let hasDir = out.wallDir.count == out.count
+        var moved = 0
+        func into(_ a: inout [Float], _ i: Int, dir: UInt8) -> Bool {
+            var q = SIMD2(a[3 * i] * c + a[3 * i + 2] * s, -a[3 * i] * s + a[3 * i + 2] * c)
+            var changed = false
+            if dir != 255 {
+                var r = (Float(dir) - best.deg).truncatingRemainder(dividingBy: 180); if r < 0 { r += 180 }
+                if let ax = r < 20 || r > 160 ? 0 : (abs(r - 90) < 20 ? 1 : nil) {
+                    let sign: Float = q[ax] >= 0 ? 1 : -1, side = (ax == 0 ? 0 : 2) + (sign > 0 ? 0 : 1)
+                    if wall[side] - sign * q[ax] < 0.3 { q[ax] = sign * wall[side]; changed = true }
+                }
+            }
+            for ax in 0..<2 {
+                let hi = wall[ax == 0 ? 0 : 2], lo = -wall[ax == 0 ? 1 : 3]
+                if q[ax] > hi { q[ax] = hi; changed = true } else if q[ax] < lo { q[ax] = lo; changed = true }
+            }
+            if a[3 * i + 1] < y0 { a[3 * i + 1] = y0; changed = true }
+            if changed { a[3 * i] = q.x * c - q.y * s; a[3 * i + 2] = q.x * s + q.y * c }
+            return changed
+        }
+        for i in 0..<out.count where into(&out.xyz, i, dir: hasDir ? out.wallDir[i] : 255) { moved += 1 }
+        for i in 0..<out.edgeCount { _ = into(&out.edgeXYZ, i, dir: 255) }
         // Edge i runs corners[i] → corners[i+1]: +b side, -a side, -b side, +a side.
         let sideOf = [2, 1, 3, 0]
         func line(_ p: SIMD3<Float>, _ q: SIMD3<Float>, dashed: Bool) {
@@ -3411,9 +3481,10 @@ enum Depth {
             line(SIMD3(a.x, y0, a.y), SIMD3(a.x, y1, a.y), dashed: false)
         }
         let size = (wall[0] + wall[1], wall[2] + wall[3])
-        return String(format: "box %.1f × %.1f m turned %.1f° (walls alone say %.1f°, %.0f m of level lines), sides seen %@, on lines %@, %d/360 directions on the box",
+        return String(format: "box %.1f × %.1f m turned %.1f° (walls alone say %.1f°, %.0f m of level lines), sides seen %@, on lines %@, by corners %@ (%d corners), %d/360 directions on the box, %d%% of points put on it",
                       size.0, size.1, best.deg, wallsSay, lineLen, seen.map { $0 ? "y" : "n" }.joined(),
-                      snapped.map { $0 ? "y" : "n" }.joined(), known.count)
+                      snapped.map { $0 ? "y" : "n" }.joined(), byCorner.map { $0 ? "y" : "n" }.joined(),
+                      cornerAt.compactMap { $0 }.count, known.count, 100 * moved / max(1, out.count))
     }
 
     /// The room from above (only what's above the camera, so walls rather than furniture),
@@ -3592,6 +3663,7 @@ struct Room3D: NSViewRepresentable {
         context.coordinator.ceiling = ceiling
         scene.rootNode.addChildNode(ceiling)
         scene.rootNode.addChildNode(Room3D.points(cloud.edgeXYZ, cloud.edgeRGB, size: 0.03, px: (2.5, 6)))
+        if cloud.box.count == 4 { scene.rootNode.addChildNode(Room3D.shell(cloud)) }
         let dot = SCNNode(geometry: SCNSphere(radius: 0.06))
         dot.geometry?.firstMaterial?.diffuse.contents = NSColor.systemRed
         dot.geometry?.firstMaterial?.lightingModel = .constant
@@ -3631,6 +3703,35 @@ struct Room3D: NSViewRepresentable {
         v.defaultCameraController.target = SCNVector3(c.x, c.y, c.z)
         v.defaultCameraController.interactionMode = .orbitTurntable
     }
+    /// The room's walls and floor as plain surfaces just behind the points, so what the camera
+    /// couldn't see (behind a person, under the desk) is still wall. Each faces into the room
+    /// only: from outside you look straight through it.
+    static func shell(_ cloud: RoomCloud) -> SCNNode {
+        let node = SCNNode(), b = cloud.box
+        let y0 = -(cloud.floor > 0 ? cloud.floor : 1.2) - 0.01, y1 = max(cloud.top, y0 + 1)
+        let mid = b.reduce(SIMD2<Float>(0, 0), +) / 4
+        func quad(_ p: [SIMD3<Float>], facing inward: SIMD3<Float>, _ color: NSColor) {
+            var v = p
+            if simd_dot(simd_cross(v[1] - v[0], v[2] - v[0]), inward) < 0 { v = [v[0], v[3], v[2], v[1]] }
+            let src = SCNGeometrySource(vertices: v.map { SCNVector3($0.x, $0.y, $0.z) })
+            let el = SCNGeometryElement(indices: [Int32(0), 1, 2, 0, 2, 3], primitiveType: .triangles)
+            let g = SCNGeometry(sources: [src], elements: [el])
+            let m = SCNMaterial()
+            m.lightingModel = .constant; m.diffuse.contents = color; m.isDoubleSided = false; m.cullMode = .back
+            g.materials = [m]
+            node.addChildNode(SCNNode(geometry: g))
+        }
+        for i in 0..<4 {
+            let a = b[i], c = b[(i + 1) % 4]
+            let out = simd_normalize((a + c) / 2 - mid) * 0.02
+            let A = a + out, C = c + out
+            quad([SIMD3(A.x, y0, A.y), SIMD3(C.x, y0, C.y), SIMD3(C.x, y1, C.y), SIMD3(A.x, y1, A.y)],
+                 facing: SIMD3(-out.x, 0, -out.y), NSColor(white: i % 2 == 0 ? 0.74 : 0.66, alpha: 1))
+        }
+        quad(b.map { SIMD3($0.x, y0, $0.y) }, facing: SIMD3(0, 1, 0), NSColor(calibratedRed: 0.45, green: 0.37, blue: 0.30, alpha: 1))
+        return node
+    }
+
     static func points(_ xyz: [Float], _ rgb: [Float], size: CGFloat, px: (CGFloat, CGFloat)) -> SCNNode {
         let n = xyz.count / 3
         guard n > 0 else { return SCNNode() }
