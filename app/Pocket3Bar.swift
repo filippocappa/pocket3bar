@@ -328,7 +328,10 @@ final class Model: ObservableObject {
                 room.show3D = true
                 let left = c.blank.isEmpty ? "" : " Left out \(c.blank.count) of bare wall up close (" + c.blank.map { String(format: "%.0f°", $0) }.joined(separator: ", ") + ")."
                 room.status = "\(c.count / 1000)k points from \(stops.count - c.blank.count) views. Drag to turn it, scroll to zoom." + left
-                    + (c.note.contains("face") ? " Sizes come from your face, so they're roughly right." : " The distances are the model's guess, so the shape is right but not the size.")
+                    + (c.box.isEmpty ? "" : " Yellow: the room's outline (dashed where the camera couldn't see).")
+                    + (c.note.contains("face") ? " Sizes come from your face, so they're roughly right"
+                       + (c.box.count == 4 ? String(format: ": the room is about %.1f × %.1f m.", simd_distance(c.box[0], c.box[1]), simd_distance(c.box[1], c.box[2])) : ".")
+                       : " The distances are the model's guess, so the shape is right but not the size.")
                 debugLog(String(format: "room 3D: %d points, %d edge points, %.1f s; scales %@", c.count, c.edgeCount,
                                 CACurrentMediaTime() - t0, c.note))
             } catch {
@@ -2619,6 +2622,8 @@ struct RoomCloud {
     let id = UUID()
     var xyz: [Float] = [], rgb: [Float] = []
     var blank: [Double] = []   // views left out: bare wall up close
+    var view: [UInt8] = []     // which view each point came from
+    var box: [SIMD2<Float>] = []   // the room's outline from above (x, z), when one was found
     var edgeXYZ: [Float] = [], edgeRGB: [Float] = []
     var note = ""
     var count: Int { xyz.count / 3 }
@@ -2637,6 +2642,9 @@ struct RoomCloud {
                 a2 += a[i..<(i + 3)]; c2 += c[i..<(i + 3)]
             }
             a = a2; c = c2
+        }
+        if view.count == count {
+            view = stride(from: 0, to: xyz.count, by: 3).compactMap { r(xyz, $0) <= cap ? view[$0 / 3] : nil }
         }
         keep(&xyz, &rgb); keep(&edgeXYZ, &edgeRGB)
     }
@@ -3010,6 +3018,8 @@ enum Depth {
         let pans = views.map(\.s.pan)
         func owner(_ az: Double) -> Int { pans.indices.min { abs(pans[$0] - az) < abs(pans[$1] - az) }! }
         var out = RoomCloud()
+        var plan: [(Float, Float, Int)] = []   // seen from above, wall height only: for checking
+        var wallish: [Bool] = []   // per point: above the camera and not a person, so most likely wall
         out.note = views.map { String(format: "%.0f°: %.2f/%.2f%@", $0.s.pan, $0.a, $0.b,
                                       $0.face.map { String(format: " (face %.2f m)", $0.z) } ?? "") }.joined(separator: ", ")
         for (k, v) in views.enumerated() {
@@ -3043,6 +3053,8 @@ enum Depth {
                     guard inv > 0.12 else { continue }    // further than ~8 m: noise
                     let p = r * Double(1 / inv)
                     out.xyz += [Float(p.x), Float(p.y), Float(p.z)]
+                    out.view.append(UInt8(k))
+                    wallish.append(r.y > 0.12 && !v.isPerson(u, y))
                     let ci = (min(h - 1, Int(y * Double(h))) * w + min(w - 1, Int(u * Double(w)))) * 4
                     out.rgb += [Float(v.rgb[ci]) / 255, Float(v.rgb[ci + 1]) / 255, Float(v.rgb[ci + 2]) / 255]
                 }
@@ -3069,8 +3081,178 @@ enum Depth {
                 }
             }
         }
+        let layout = squareUp(&out, wallish)
+        out.note += "; " + layout
         out.trimFar()
+        for i in stride(from: 0, to: out.xyz.count, by: 3 * 4) where out.xyz[i + 1] > 0.12 * (out.xyz[i] * out.xyz[i] + out.xyz[i + 2] * out.xyz[i + 2]).squareRoot() {
+            plan.append((out.xyz[i], out.xyz[i + 2], Int(out.view[i / 3])))
+        }
+        writePlan(plan, views.map(\.s.pan), box: out.box)
         return out
+    }
+
+    /// Rooms are boxes: find the two directions the walls run (the turn that lines the most
+    /// wall points up), the wall on each side, and pull each direction's points in or out
+    /// along their line of sight so the walls land on that box. Each picture's depth bows a
+    /// little in its own way, and this is what makes neighbouring pictures meet in straight
+    /// walls. Things in front of a wall move with it; a recess like a doorway stays a recess.
+    /// A side the camera never saw is closed where the other walls end, drawn dashed.
+    static func squareUp(_ out: inout RoomCloud, _ wallish: [Bool]) -> String {
+        var P: [SIMD2<Float>] = []
+        for i in stride(from: 0, to: min(wallish.count, out.count), by: 2) where wallish[i] {
+            P.append(SIMD2(out.xyz[3 * i], out.xyz[3 * i + 2]))
+        }
+        guard P.count > 2000 else { return "no box (too few wall points)" }
+        let radii = P.map { simd_length($0) }.sorted()
+        let R = radii[radii.count * 99 / 100]
+        // 1. Which way the walls run.
+        let bin: Float = 0.05, nb = Int(2 * R / bin) + 2
+        var best = (score: -1.0, deg: Float(0))
+        for deg in stride(from: Float(0), to: 90, by: 0.5) {
+            let c = cos(deg * .pi / 180), s = sin(deg * .pi / 180)
+            var ha = [Int](repeating: 0, count: nb), hb = ha
+            for p in P {
+                let a = p.x * c + p.y * s, b = -p.x * s + p.y * c
+                ha[min(nb - 1, max(0, Int((a + R) / bin)))] += 1
+                hb[min(nb - 1, max(0, Int((b + R) / bin)))] += 1
+            }
+            let score = (ha + hb).reduce(0.0) { $0 + Double($1 * $1) }
+            if score > best.score { best = (score, deg) }
+        }
+        let c = cos(best.deg * .pi / 180), s = sin(best.deg * .pi / 180)
+        let A = P.map { SIMD2($0.x * c + $0.y * s, -$0.x * s + $0.y * c) }
+        // 2. The wall on each side: the busiest line among the further half of what that side sees.
+        //    Sides: +a, -a, +b, -b.
+        var wall = [Float](repeating: 0, count: 4), seen = [Bool](repeating: false, count: 4)
+        for side in 0..<4 {
+            let axis = side < 2 ? 0 : 1, sign: Float = side % 2 == 0 ? 1 : -1
+            let t = A.compactMap { q -> Float? in
+                let along = sign * q[axis], across = abs(q[1 - axis])
+                return along > 0 && along >= across ? along : nil
+            }.sorted()
+            let half = A.compactMap { q -> Float? in sign * q[axis] > 0 ? sign * q[axis] : nil }.sorted()
+            if t.count >= 400 {
+                let w: Float = 0.03, n = Int(t.last! / w) + 3
+                var h = [Int](repeating: 0, count: n)
+                for v in t { h[Int(v / w)] += 1 }
+                let lo = Int(t[t.count / 2] / w)
+                var top = (cnt: -1, at: lo)
+                for i in max(1, lo)..<(n - 1) {
+                    let cnt = h[i - 1] + h[i] + h[i + 1]
+                    if cnt > top.cnt { top = (cnt, i) }
+                }
+                wall[side] = (Float(top.at) + 0.5) * w; seen[side] = true
+            } else {
+                // Never seen: close the room where the walls either side of it end.
+                wall[side] = max(0.25, half.isEmpty ? 0.25 : half[half.count * 98 / 100])
+            }
+        }
+        // 3. How far the box is in each direction, and how far the points are.
+        func boxDist(_ dir: SIMD2<Float>) -> (Float, Int) {
+            let a = dir.x * c + dir.y * s, b = -dir.x * s + dir.y * c
+            var t = Float.infinity, which = 0
+            let cand: [(Float, Int)] = [(a > 1e-4 ? wall[0] / a : .infinity, 0), (a < -1e-4 ? wall[1] / -a : .infinity, 1),
+                                        (b > 1e-4 ? wall[2] / b : .infinity, 2), (b < -1e-4 ? wall[3] / -b : .infinity, 3)]
+            for (v, i) in cand where v < t { t = v; which = i }
+            return (t, which)
+        }
+        func azBin(_ x: Float, _ z: Float) -> Float {
+            var d = atan2(x, -z) * 180 / .pi
+            if d < 0 { d += 360 }
+            return d
+        }
+        var per = [[Float]](repeating: [], count: 360)
+        for p in P { per[min(359, Int(azBin(p.x, p.y)))].append(simd_length(p)) }
+        var ratio = [Float?](repeating: nil, count: 360)
+        for b in 0..<360 where per[b].count >= 20 {
+            let d = per[b].sorted()[per[b].count * 3 / 4]
+            let az = (Float(b) + 0.5) * .pi / 180
+            let (t, side) = boxDist(SIMD2(sin(az), -cos(az)))
+            let r = t / d
+            if seen[side], r > 0.7, r < 1.4 { ratio[b] = r }
+        }
+        let known = (0..<360).filter { ratio[$0] != nil }
+        guard !known.isEmpty else { return "no box (walls not clear)" }
+        var fill = [Float](repeating: 1, count: 360)
+        for b in 0..<360 {
+            if let r = ratio[b] { fill[b] = r; continue }
+            // Between the nearest known bins either side (going round).
+            let next = known.first { $0 > b } ?? (known[0] + 360), prev = known.last { $0 < b } ?? (known.last! - 360)
+            let rn = ratio[(next + 360) % 360]!, rp = ratio[(prev + 360) % 360]!
+            let f = Float(b - prev) / Float(max(1, next - prev))
+            fill[b] = rp + (rn - rp) * f
+        }
+        var smooth = fill
+        for b in 0..<360 { smooth[b] = (-3...3).reduce(Float(0)) { $0 + fill[(b + $1 + 360) % 360] } / 7 }
+        func scale(_ x: Float, _ z: Float) -> Float {
+            let a = azBin(x, z) - 0.5, i = Int(floor(a)), f = a - floor(a)
+            return smooth[(i + 360) % 360] * (1 - f) + smooth[(i + 1 + 360) % 360] * f
+        }
+        for i in stride(from: 0, to: out.xyz.count, by: 3) {
+            let k = scale(out.xyz[i], out.xyz[i + 2])
+            out.xyz[i] *= k; out.xyz[i + 1] *= k; out.xyz[i + 2] *= k
+        }
+        for i in stride(from: 0, to: out.edgeXYZ.count, by: 3) {
+            let k = scale(out.edgeXYZ[i], out.edgeXYZ[i + 2])
+            out.edgeXYZ[i] *= k; out.edgeXYZ[i + 1] *= k; out.edgeXYZ[i + 2] *= k
+        }
+        // 4. The box itself, in yellow: floor and ceiling outline and the four corners. Sides
+        //    never seen are dashed.
+        let ys = stride(from: 1, to: out.xyz.count, by: 3 * 7).map { out.xyz[$0] }.sorted()
+        let y0 = ys[ys.count * 3 / 100], y1 = ys[ys.count * 97 / 100]
+        let cornersA: [SIMD2<Float>] = [SIMD2(wall[0], wall[2]), SIMD2(-wall[1], wall[2]), SIMD2(-wall[1], -wall[3]), SIMD2(wall[0], -wall[3])]
+        let corners = cornersA.map { SIMD2($0.x * c - $0.y * s, $0.x * s + $0.y * c) }
+        out.box = corners
+        // Edge i runs corners[i] → corners[i+1]: +b side, -a side, -b side, +a side.
+        let sideOf = [2, 1, 3, 0]
+        func line(_ p: SIMD3<Float>, _ q: SIMD3<Float>, dashed: Bool) {
+            let n = max(2, Int(simd_length(q - p) / 0.01))
+            for j in 0...n where !dashed || (j / 6) % 2 == 0 {
+                let v = p + (q - p) * Float(j) / Float(n)
+                out.edgeXYZ += [v.x, v.y, v.z]; out.edgeRGB += [1, 0.85, 0.1]
+            }
+        }
+        for i in 0..<4 {
+            let a = corners[i], b = corners[(i + 1) % 4], dashed = !seen[sideOf[i]]
+            line(SIMD3(a.x, y0, a.y), SIMD3(b.x, y0, b.y), dashed: dashed)
+            line(SIMD3(a.x, y1, a.y), SIMD3(b.x, y1, b.y), dashed: dashed)
+            line(SIMD3(a.x, y0, a.y), SIMD3(a.x, y1, a.y), dashed: false)
+        }
+        let size = (wall[0] + wall[1], wall[2] + wall[3])
+        return String(format: "box %.1f × %.1f m turned %.1f°, sides seen %@, %d/360 directions straightened",
+                      size.0, size.1, best.deg, seen.map { $0 ? "y" : "n" }.joined(), known.count)
+    }
+
+    /// The room from above (only what's above the camera, so walls rather than furniture),
+    /// each view in its own colour, saved next to the scan as plan.png. For checking the shape.
+    static func writePlan(_ pts: [(Float, Float, Int)], _ pans: [Double], box: [SIMD2<Float>]) {
+        let S = 800
+        guard !pts.isEmpty, let ctx = CGContext(data: nil, width: S, height: S, bitsPerComponent: 8, bytesPerRow: 0,
+                                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return }
+        ctx.setFillColor(gray: 0, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: S, height: S))
+        let rs = pts.map { ($0.0 * $0.0 + $0.1 * $0.1).squareRoot() }.sorted()
+        let R = CGFloat(rs[rs.count * 97 / 100]) * 1.1, k = CGFloat(S) / (2 * R)
+        for (x, z, v) in pts {
+            let c = NSColor(hue: CGFloat(v) / CGFloat(max(1, pans.count)), saturation: 0.9, brightness: 1, alpha: 0.5)
+            ctx.setFillColor(c.cgColor)
+            ctx.fill(CGRect(x: CGFloat(S) / 2 + CGFloat(x) * k, y: CGFloat(S) / 2 + CGFloat(z) * k, width: 1.5, height: 1.5))
+        }
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.fillEllipse(in: CGRect(x: S / 2 - 5, y: S / 2 - 5, width: 10, height: 10))
+        if box.count == 4 {
+            ctx.setStrokeColor(NSColor.yellow.cgColor); ctx.setLineWidth(2)
+            ctx.addLines(between: (box + [box[0]]).map { CGPoint(x: CGFloat(S) / 2 + CGFloat($0.x) * k, y: CGFloat(S) / 2 + CGFloat($0.y) * k) })
+            ctx.strokePath()
+        }
+        // 1 m grid ticks
+        ctx.setStrokeColor(NSColor(white: 1, alpha: 0.25).cgColor)
+        var m: CGFloat = 1
+        while m * k < CGFloat(S) / 2 { ctx.stroke(CGRect(x: CGFloat(S) / 2 - m * k, y: CGFloat(S) / 2 - m * k, width: 2 * m * k, height: 2 * m * k)); m += 1 }
+        guard let img = ctx.makeImage(),
+              let d = CGImageDestinationCreateWithURL(scanDir.appendingPathComponent("plan.png") as CFURL, UTType.png.identifier as CFString, 1, nil)
+        else { return }
+        CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
     }
 
     /// Where a person is in a picture (Vision's person segmentation), 0–1 top-left like `Map`.
