@@ -37,6 +37,7 @@ class CameraTest(unittest.TestCase):
         with server._lock:
             server._stop_helper()
         server.gimbal.ranges = None
+        server.lens_cmd.clear()
         if os.path.exists(server.PRESETS_FILE):
             os.remove(server.PRESETS_FILE)
 
@@ -123,6 +124,25 @@ class LensAndPresetTest(CameraTest):
         server.handle("/api/preset/save", {"slot": 2})
         server.handle("/api/goto", {"pan": 0, "tilt": 0})     # front
         self.assertEqual(server.handle("/api/preset/recall", {"slot": 2})["pan"], 170)
+
+    def test_zoom_and_roll_report_the_new_value_while_the_camera_catches_up(self):
+        server.handle("/api/zoom", {"zoom": 2.5})
+        server.handle("/api/roll", {"roll": 7})
+        real_get = server.get
+        def slow_get(req, sel, n):   # the camera still reports 1x and level
+            if sel == server.ZOOM: return (100).to_bytes(2, "little")
+            if sel == server.ROLL: return (0).to_bytes(2, "little", signed=True)
+            return real_get(req, sel, n)
+        server.get = slow_get
+        try:
+            s = server.handle("/api/state", {})
+            self.assertEqual((s["zoom"], s["roll"]), (2.5, 7))
+            for k in server.lens_cmd:    # long after the change, trust the camera again
+                server.lens_cmd[k] = (server.lens_cmd[k][0], time.time() - server.LENS_SETTLE - 1)
+            s = server.handle("/api/state", {})
+            self.assertEqual((s["zoom"], s["roll"]), (1.0, 0))
+        finally:
+            server.get = real_get
 
     def test_preset_delete(self):
         server.handle("/api/preset/save", {"slot": 1})

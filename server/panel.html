@@ -224,7 +224,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let S = null, dragging = null, busy = null, busySince = 0;
+let S = null, dragging = null, draft = { zoom: null, roll: null }, busy = null, busySince = 0;
 
 async function api(path, body) {
   try {
@@ -246,8 +246,14 @@ function render(s) {
   $("zoomChip").textContent = s.zoom.toFixed(1) + "×";
   $("flipT").textContent = s.pan > 90 ? "Turn to front" : "Turn to selfie";
   arrived(s);
-  if (dragging !== "zoom") { $("zoom").value = s.zoom; $("zoomV").textContent = s.zoom.toFixed(1) + "×"; }
-  if (dragging !== "roll") { $("roll").value = s.roll; $("rollV").textContent = s.roll + "°"; }
+  // After a slider is let go, keep showing its value until the camera reports it (or a
+  // moment passes), so it doesn't jump back to the old reading and then forward again.
+  for (const [k, tol] of [["zoom", 0.06], ["roll", 0.5]]) {
+    if (dragging === k) continue;
+    const d = draft[k];
+    if (d) { if (Math.abs(s[k] - d.v) < tol || performance.now() > d.by) draft[k] = null; else continue; }
+    $(k).value = s[k]; $(k + "V").textContent = k === "zoom" ? s.zoom.toFixed(1) + "×" : s.roll + "°";
+  }
   $("zoom").min = s.ranges.zoom[0]; $("zoom").max = s.ranges.zoom[1];
   $("roll").min = s.ranges.roll[0]; $("roll").max = s.ranges.roll[1];
   renderMode();
@@ -392,7 +398,7 @@ for (const k of ["speed", "pace"]) {
 for (const k of ["zoom", "roll"]) {
   const el = $(k);
   el.addEventListener("pointerdown", () => (dragging = k));
-  el.addEventListener("pointerup", () => (dragging = null));
+  document.addEventListener("pointerup", () => { if (dragging === k) dragging = null; });   // even if let go outside
   el.addEventListener("input", () => {
     if (k === "roll") {
       // Snap to level only when coming back into ±3° from further out; moving out from 0 still allows 1°, 2°, 3°.
@@ -402,13 +408,19 @@ for (const k of ["zoom", "roll"]) {
       if (rollSnapped) el.value = 0;
     }
     $(k + "V").textContent = k === "zoom" ? (+el.value).toFixed(1) + "×" : el.value + "°";
+    draft[k] = { v: +el.value, by: performance.now() + 2500 };
     api("/api/" + k, { [k]: +el.value });
   });
 }
 let rollLast = null, rollSnapped = false;
 $("roll").addEventListener("change", () => { rollLast = null; rollSnapped = false; });
-$("zoomReset").onclick = () => api("/api/zoom", { zoom: 1 });
-$("rollReset").onclick = () => api("/api/roll", { roll: 0 });
+function resetLens(k, v) {
+  draft[k] = { v, by: performance.now() + 2500 };
+  $(k).value = v; $(k + "V").textContent = k === "zoom" ? v.toFixed(1) + "×" : v + "°";
+  api("/api/" + k, { [k]: v });
+}
+$("zoomReset").onclick = () => resetLens("zoom", 1);
+$("rollReset").onclick = () => resetLens("roll", 0);
 
 const KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
 const held = new Set();
@@ -416,8 +428,10 @@ document.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT" && e.target.type !== "range") return;
   if (KEYS[e.key]) { e.preventDefault(); if (!held.has(e.key)) { held.add(e.key); keysMove(); } return; }
   if (e.repeat) return;
-  if (e.key === "+" || e.key === "=") api("/api/zoom", { zoom: S.zoom + 0.2 });
-  else if (e.key === "-" || e.key === "_") api("/api/zoom", { zoom: S.zoom - 0.2 });
+  if (e.key === "+" || e.key === "=" || e.key === "-" || e.key === "_") {
+    const [lo, hi] = S.ranges.zoom, now = draft.zoom ? draft.zoom.v : S.zoom;
+    resetLens("zoom", Math.min(hi, Math.max(lo, Math.round((now + (e.key === "+" || e.key === "=" ? 0.2 : -0.2)) * 10) / 10)));
+  }
   else if (e.key === "l" || e.key === "L") $("recentre").click();
   else if (e.key === "f" || e.key === "F") $("flip").click();
   else if (e.key === "t" || e.key === "T") setMode(mode() === "follow" ? "hold" : "follow");

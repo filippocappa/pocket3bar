@@ -100,6 +100,17 @@ final class Model: ObservableObject {
     @Published var rollDraft: Double?
     /// Tilt horizon snaps to 0 only on the way back: these remember where the drag was.
     var rollLast: Double?, rollSnapped = false
+    /// After a slider is let go, keep showing its value until the camera reports it (or a
+    /// moment passes), so it doesn't jump back to the old reading and then forward again.
+    var zoomSettleBy: CFTimeInterval?, rollSettleBy: CFTimeInterval?
+    func letGo(zoom: Bool) {
+        if zoom { zoomSettleBy = CACurrentMediaTime() + 2.5 } else { rollSettleBy = CACurrentMediaTime() + 2.5 }
+    }
+    private func settleDrafts(_ s: CamState) {
+        let now = CACurrentMediaTime()
+        if let by = zoomSettleBy, let d = zoomDraft, abs(s.zoom - d) < 0.06 || now > by { zoomDraft = nil; zoomSettleBy = nil }
+        if let by = rollSettleBy, let d = rollDraft, abs(s.roll - d) < 0.5 || now > by { rollDraft = nil; rollSettleBy = nil }
+    }
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var videoProblem: String?
     @Published var previewOn = UserDefaults.standard.object(forKey: "previewOn") as? Bool ?? true {
@@ -186,6 +197,7 @@ final class Model: ObservableObject {
             let data = try await API.call(path ?? "api/state", path == nil ? nil : body)
             if let s = try? JSONDecoder().decode(CamState.self, from: data) {
                 state = s
+                settleDrafts(s)
                 tracker.zoom = s.zoom
                 arrived()
             }
@@ -922,15 +934,15 @@ struct PanelView: View {
             Joystick(m: m)
             VStack(alignment: .leading, spacing: 12) {
                 slider("Zoom", value: String(format: "%.1f×", m.zoomDraft ?? s.zoom), reset: "Click to go back to 1×",
-                       onReset: { m.post("api/zoom", ["zoom": 1]) }) {
+                       onReset: { m.zoomDraft = 1; m.letGo(zoom: true); m.post("api/zoom", ["zoom": 1]) }) {
                     Slider(value: Binding(get: { m.zoomDraft ?? s.zoom },
                                           set: { let z = ($0 * 10).rounded() / 10
                                                   if z != m.zoomDraft { m.zoomDraft = z; m.post("api/zoom", ["zoom": z]) } }),
                            in: s.ranges.zoom[0]...max(s.ranges.zoom[1], s.ranges.zoom[0] + 0.1),
-                           onEditingChanged: { if !$0 { m.zoomDraft = nil } })
+                           onEditingChanged: { if $0 { m.zoomSettleBy = nil } else { m.letGo(zoom: true) } })
                 }
                 slider("Tilt horizon", value: "\(Int(m.rollDraft ?? s.roll))°", reset: "Click to level the horizon",
-                       onReset: { m.post("api/roll", ["roll": 0]) }) {
+                       onReset: { m.rollDraft = 0; m.letGo(zoom: false); m.post("api/roll", ["roll": 0]) }) {
                     Slider(value: Binding(get: { m.rollDraft ?? s.roll },
                                           set: { raw in
                                                   // Snap to level only when coming back into ±3° from further out;
@@ -947,7 +959,9 @@ struct PanelView: View {
                                                       m.rollDraft = r; m.post("api/roll", ["roll": Int(r)])
                                                   } }),
                            in: s.ranges.roll[0]...max(s.ranges.roll[1], s.ranges.roll[0] + 1),
-                           onEditingChanged: { if !$0 { m.rollDraft = nil; m.rollLast = nil; m.rollSnapped = false } })
+                           onEditingChanged: { editing in
+                               if editing { m.rollSettleBy = nil }
+                               else { m.letGo(zoom: false); m.rollLast = nil; m.rollSnapped = false } })
                 }
             }
             .padding(.trailing, 8)

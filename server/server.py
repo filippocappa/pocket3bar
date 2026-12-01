@@ -36,7 +36,8 @@ ARCSEC = 3600
 DRIFT_LIMIT = 60      # deg: farther than this from the target, after DRIFT_GRACE...
 DRIFT_GRACE = 3.0     # s: ...means the camera was turned by hand; stop holding
 GLIDE_TIMEOUT = 0.5   # s: a glide speed lapses (eases to a stop) if the page stops renewing it
-GLIDE_EASE = 0.25     # s: time constant for easing between speeds
+GLIDE_EASE = 0.25
+LENS_SETTLE = 2.0     # s: the camera reports the old zoom/roll for up to ~1 s after a change     # s: time constant for easing between speeds
 
 # What Pocket3Bar was tested against. None of the camera's webcam behaviour is documented
 # by DJI, so if a firmware update changes the USB release number or the control ranges,
@@ -239,14 +240,37 @@ def save_presets(p):
         json.dump(p, f, indent=2)
 
 
+# Last zoom/roll asked for, and when. The camera takes a moment to report a new value
+# (zoom passes through in-between values on the way), so for a short while state()
+# reports what was asked for; otherwise sliders jump back and forth when let go.
+lens_cmd = {}
+
+
+def set_zoom(z):
+    set_ctrl(ZOOM, struct.pack("<H", round(z * 100)))
+    lens_cmd["zoom"] = (round(z, 2), time.time())
+
+
+def set_roll(r):
+    set_ctrl(ROLL, struct.pack("<h", int(r)))
+    lens_cmd["roll"] = (int(r), time.time())
+
+
+def lens(key, actual, tol):
+    c = lens_cmd.get(key)
+    if c and time.time() - c[1] < LENS_SETTLE and abs(actual - c[0]) > tol:
+        return c[0]
+    return actual
+
+
 def state():
     gimbal.ensure()
     pan, tilt = gimbal.position()
     return {
         "connected": True,
         "pan": round(pan, 1), "tilt": round(tilt, 1),
-        "zoom": struct.unpack("<H", get("81", ZOOM, 2))[0] / 100,
-        "roll": struct.unpack("<h", get("81", ROLL, 2))[0],
+        "zoom": lens("zoom", struct.unpack("<H", get("81", ZOOM, 2))[0] / 100, 0.015),
+        "roll": lens("roll", struct.unpack("<h", get("81", ROLL, 2))[0], 0),
         "hold": gimbal.hold,
         "facing": "selfie" if pan > 90 else "front",
         "target": [round(x, 2) for x in gimbal.target] if gimbal.target else None,
@@ -281,7 +305,7 @@ def handle(path, body):
     elif path == "/api/recentre":
         # Straight ahead on the side it faces, tilt and horizon flat.
         gimbal.ensure()
-        set_ctrl(ROLL, struct.pack("<h", 0))
+        set_roll(0)
         cur = gimbal.target or gimbal.position()
         gimbal.goto(180 if cur[0] > 90 else 0, 0)
     elif path == "/api/flip":
@@ -289,11 +313,11 @@ def handle(path, body):
     elif path == "/api/zoom":
         gimbal.ensure()
         z = clamp(float(body["zoom"]), *gimbal.ranges["zoom"])
-        set_ctrl(ZOOM, struct.pack("<H", round(z * 100)))
+        set_zoom(z)
     elif path == "/api/roll":
         gimbal.ensure()
         r = clamp(int(body["roll"]), *gimbal.ranges["roll"])
-        set_ctrl(ROLL, struct.pack("<h", r))
+        set_roll(r)
     elif path == "/api/preset/save":
         p = load_presets()
         s = state()
@@ -309,8 +333,8 @@ def handle(path, body):
         p = load_presets().get(str(body["slot"]))
         if not p:
             raise CameraError("empty preset")
-        set_ctrl(ZOOM, struct.pack("<H", round(p["zoom"] * 100)))
-        set_ctrl(ROLL, struct.pack("<h", int(p["roll"])))
+        set_zoom(p["zoom"])
+        set_roll(int(p["roll"]))
         gimbal.goto(p["pan"], p["tilt"])
     else:
         raise KeyError(path)
