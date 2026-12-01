@@ -303,6 +303,7 @@ final class Model: ObservableObject {
         if save { post("api/preset/save", ["slot": i]) }
         else if state?.presets[String(i)] != nil { pauseTracking(); post("api/preset/recall", ["slot": i]) }
     }
+    func deletePreset(_ i: Int) { post("api/preset/delete", ["slot": i]) }
 
     func setTracking(_ m: TrackMode) {
         switch m {
@@ -953,24 +954,7 @@ struct PanelView: View {
             Text("Saved shots").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                 .padding(.horizontal, 4)
             HStack(spacing: 6) {
-                ForEach(1...4, id: \.self) { i in
-                    let p = s.presets[String(i)]
-                    Button(action: { m.preset(i, save: p == nil || NSEvent.modifierFlags.contains(.option)) }) {
-                        Group {
-                            if p != nil { Text("\(i)").font(.system(size: 12, weight: .medium)) }
-                            else { Image(systemName: "plus").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary) }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 30)
-                        .contentShape(Rectangle())
-                        .modifier(ShotBackground(filled: p != nil))
-                    }
-                    .buttonStyle(.plain)
-                    .help(p.map { "Go to shot \(i): pan \(Int($0.pan))°, tilt \(Int($0.tilt))°, \(String(format: "%.1f", $0.zoom))×. ⌥-click to replace it with the current shot." }
-                          ?? "Save the current shot here")
-                    .contextMenu {
-                        Button("Save current shot as \(i)") { m.preset(i, save: true) }
-                    }
-                }
+                ForEach(1...4, id: \.self) { i in ShotSlot(m: m, i: i, p: s.presets[String(i)]) }
             }
         }
     }
@@ -1036,6 +1020,55 @@ struct MenuRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+    }
+}
+
+/// One saved-shot button. Click goes there (or saves into an empty slot), ⌥-click replaces it,
+/// the × that appears on hover deletes it, and right-click offers all three.
+struct ShotSlot: View {
+    @ObservedObject var m: Model
+    let i: Int, p: Preset?
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: { m.preset(i, save: p == nil || NSEvent.modifierFlags.contains(.option)) }) {
+            Group {
+                if p != nil { Text("\(i)").font(.system(size: 12, weight: .medium)) }
+                else { Image(systemName: "plus").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary) }
+            }
+            .frame(maxWidth: .infinity, minHeight: 30)
+            .contentShape(Rectangle())
+            .modifier(ShotBackground(filled: p != nil))
+        }
+        .buttonStyle(.plain)
+        .help(p.map { "Go to shot \(i): pan \(Int($0.pan))°, tilt \(Int($0.tilt))°, \(String(format: "%.1f", $0.zoom))×. ⌥-click to replace it, × to delete it." }
+              ?? "Save the current shot here")
+        .overlay(alignment: .topTrailing) {
+            if p != nil && hover {
+                Button { withAnimation(.easeOut(duration: 0.15)) { m.deletePreset(i) } } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, Color(nsColor: .systemGray))
+                        .background(Circle().fill(.white).padding(2))
+                }
+                .buttonStyle(.plain)
+                .offset(x: 5, y: -5)
+                .help("Delete shot \(i)")
+                .transition(.opacity)
+            }
+        }
+        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
+        .contextMenu {
+            if p != nil {
+                Button("Go to shot \(i)") { m.preset(i, save: false) }
+                Button("Replace with the current shot") { m.preset(i, save: true) }
+                Divider()
+                Button("Delete shot \(i)") { m.deletePreset(i) }
+            } else {
+                Button("Save the current shot as \(i)") { m.preset(i, save: true) }
+            }
+        }
     }
 }
 

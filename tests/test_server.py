@@ -124,6 +124,15 @@ class LensAndPresetTest(CameraTest):
         server.handle("/api/goto", {"pan": 0, "tilt": 0})     # front
         self.assertEqual(server.handle("/api/preset/recall", {"slot": 2})["pan"], 170)
 
+    def test_preset_delete(self):
+        server.handle("/api/preset/save", {"slot": 1})
+        server.handle("/api/preset/save", {"slot": 2})
+        s = server.handle("/api/preset/delete", {"slot": 1})
+        self.assertEqual(sorted(s["presets"]), ["2"])
+        with self.assertRaisesRegex(server.CameraError, "empty preset"):
+            server.handle("/api/preset/recall", {"slot": 1})
+        server.handle("/api/preset/delete", {"slot": 4})   # deleting an empty slot is harmless
+
     def test_empty_preset(self):
         with self.assertRaisesRegex(server.CameraError, "empty preset"):
             server.handle("/api/preset/recall", {"slot": 3})

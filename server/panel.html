@@ -62,30 +62,55 @@
   .seg button[aria-pressed="true"] { background: var(--tile); box-shadow: 0 1px 3px rgba(0,0,0,.15); font-weight: 600; }
   .caption { margin: 0; font-size: 13px; color: var(--muted); min-height: 18px; }
 
-  .point { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
-  .joy { position: relative; width: 136px; height: 136px; flex-shrink: 0; border-radius: 50%; background: var(--fill); }
-  .joy button { position: absolute; width: 44px; height: 44px; border-radius: 50%; background: transparent;
-                color: var(--muted); display: grid; place-items: center; }
-  .joy button:hover { color: var(--ink); }
-  .joy button.pressed { background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent); }
-  .joy [data-n="0,1"] { left: 46px; top: 2px; } .joy [data-n="0,-1"] { left: 46px; bottom: 2px; }
-  .joy [data-n="-1,0"] { left: 2px; top: 46px; } .joy [data-n="1,0"] { right: 2px; top: 46px; }
-  .joy #level { left: 52px; top: 52px; width: 32px; height: 32px; background: var(--knob);
-                box-shadow: 0 1px 4px rgba(0,0,0,.25); }
-  .acts { display: flex; flex-direction: column; gap: 8px; flex: 1 1 120px; }
-  .acts button { height: 40px; border-radius: 10px; font-size: 13px; font-weight: 500; background: var(--fill2); }
+  .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .tilebtn { display: flex; align-items: center; gap: 10px; height: 56px; padding: 0 12px; border-radius: 12px;
+             background: var(--tile); box-shadow: 0 0 0 .5px var(--hair); text-align: left; transition: transform .2s; }
+  .tilebtn:hover:not(:disabled) { background: color-mix(in srgb, var(--tile) 92%, var(--ink)); }
+  .tilebtn:disabled { opacity: 1; cursor: progress; transform: scale(.97); }
+  .tilebtn .ic { width: 30px; height: 30px; flex-shrink: 0; border-radius: 50%; display: grid; place-items: center;
+                 background: var(--fill2); color: var(--ink); }
+  .tilebtn:disabled .ic { background: var(--accent); color: #fff; }
+  .tilebtn:disabled .ic svg { animation: spin 1.1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .tilebtn .tx { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .tilebtn b { font-size: 13px; font-weight: 600; white-space: nowrap; }
+  .tilebtn small { font-size: 11px; color: var(--muted); white-space: nowrap; }
+
+  .ctrl { display: flex; align-items: center; gap: 16px; padding: 6px; flex-wrap: wrap; }
+  .joy { position: relative; width: 120px; height: 120px; flex-shrink: 0; border-radius: 50%; background: var(--fill2);
+         touch-action: none; cursor: grab; }
+  .joy.active { background: color-mix(in srgb, var(--fill2) 100%, var(--ink) 4%); cursor: grabbing; }
+  .joy .chev { position: absolute; left: 50%; top: 50%; width: 10px; height: 10px; margin: -5px; color: var(--muted);
+               opacity: .7; transform: rotate(var(--r)) translateY(-47px); pointer-events: none; }
+  .joy .knob { position: absolute; left: 40px; top: 40px; width: 40px; height: 40px; border-radius: 50%;
+               background: var(--knob); box-shadow: 0 1px 4px rgba(0,0,0,.25), inset 0 0 0 .5px var(--hair);
+               display: grid; place-items: center; pointer-events: none;
+               transition: transform .35s cubic-bezier(.34, 1.56, .64, 1); }
+  .joy.active .knob { transition: transform .06s linear; box-shadow: 0 2px 8px rgba(0,0,0,.3); }
+  .joy .knob i { width: 14px; height: 14px; border-radius: 50%; background: var(--accent); opacity: 0; transition: opacity .15s; }
+  .joy.active .knob i { opacity: .9; }
+  .sliders { display: flex; flex-direction: column; gap: 14px; flex: 1 1 140px; min-width: 0; padding-right: 6px; }
 
   .slider { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
-  .slider .top { display: flex; justify-content: space-between; align-items: baseline; }
+  .slider .top { display: flex; justify-content: space-between; align-items: baseline; width: 100%;
+                 background: none; padding: 0; font-size: 12px; color: var(--muted); }
   .slider .top b { font-weight: 600; color: var(--ink); }
-  .slider .top button { background: none; padding: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-  .slider .top button:hover { color: var(--accent); }
+  .slider .top span { font-variant-numeric: tabular-nums; }
+  button.top:hover b { color: var(--accent); }
+  .slider .ends { display: flex; justify-content: space-between; font-size: 11px; }
   input[type=range] { width: 100%; margin: 0; accent-color: var(--accent); }
 
-  .shots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .shots button { height: 44px; border-radius: 10px; background: var(--fill); font-size: 13px; font-weight: 500; }
-  .shots button.empty { background: transparent; border: 1px dashed var(--hair); color: var(--muted); font-weight: 400; }
-  .shots button:hover { background: var(--fill2); }
+  .shots { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .slot { position: relative; }
+  .slot .go { width: 100%; height: 36px; border-radius: 9px; background: var(--fill); color: var(--muted); font-size: 16px; }
+  .slot.filled .go { background: var(--tile); box-shadow: 0 0 0 .5px var(--hair), 0 1px 2px rgba(0,0,0,.06);
+                     color: var(--ink); font-size: 13px; font-weight: 600; }
+  .slot .go:hover { background: var(--fill2); }
+  .slot .del { position: absolute; right: -6px; top: -6px; width: 18px; height: 18px; border-radius: 50%; padding: 0;
+               background: #8e8e93; color: #fff; display: grid; place-items: center; opacity: 0;
+               box-shadow: 0 0 0 2px var(--tile); transition: opacity .12s; }
+  .slot.filled:hover .del, .slot .del:focus-visible { opacity: 1; }
+  .slot .del:hover { background: var(--warn); }
   .note { margin: 0; font-size: 12px; color: var(--muted); }
 
   details.card { display: block; }
@@ -129,49 +154,56 @@
     </section>
 
     <aside>
-      <div class="card">
-        <h2>Point the camera</h2>
-        <div class="point">
-          <div class="joy">
-            <button data-n="0,1" aria-label="Tilt up" title="Tilt up (↑)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
-            <button data-n="0,-1" aria-label="Tilt down" title="Tilt down (↓)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
-            <button data-n="-1,0" aria-label="Pan left" title="Pan left (←)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
-            <button data-n="1,0" aria-label="Pan right" title="Pan right (→)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
-            <button id="level" aria-label="Level the tilt" title="Level the tilt, keep the direction"></button>
-          </div>
-          <div class="acts">
-            <button id="flip" title="Turn between front and selfie (F)">Turn to selfie</button>
-            <button id="recentre" title="Straight ahead, tilt and horizon flat (L)">Level</button>
-          </div>
-        </div>
-        <label class="slider">
-          <span class="top"><b>Zoom</b><button type="button" id="zoomReset" title="Back to 1×"><span id="zoomV">1.0×</span></button></span>
-          <input type="range" id="zoom" min="1" max="4" step="0.1" value="1">
-        </label>
-        <label class="slider">
-          <span class="top"><b>Tilt horizon</b><button type="button" id="rollReset" title="Back to flat"><span id="rollV">0°</span></button></span>
-          <input type="range" id="roll" min="-30" max="30" step="1" value="0">
-        </label>
+      <div class="tiles">
+        <button class="tilebtn" id="flip" title="Turn between front and selfie (F)">
+          <span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 21v-5h5"/></svg></span>
+          <span class="tx"><b id="flipT">Turn to selfie</b><small id="flipS">Facing front</small></span>
+        </button>
+        <button class="tilebtn" id="recentre" title="Straight ahead, tilt and horizon flat (L)">
+          <span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></span>
+          <span class="tx"><b>Level</b><small id="levelS">Straight ahead</small></span>
+        </button>
       </div>
 
-      <div class="card">
+      <div class="card" style="padding: 10px">
+        <div class="ctrl">
+          <div class="joy" id="joy" title="Drag to point the camera. The further you drag, the faster it turns. Arrow keys work too.">
+            <svg class="chev" style="--r:0deg" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 6.5L5 3.5 8 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="chev" style="--r:90deg" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 6.5L5 3.5 8 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="chev" style="--r:180deg" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 6.5L5 3.5 8 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="chev" style="--r:270deg" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 6.5L5 3.5 8 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="knob" id="knob"><i></i></span>
+          </div>
+          <div class="sliders">
+            <label class="slider">
+              <button type="button" class="top" id="zoomReset" title="Click to go back to 1×"><b>Zoom</b><span id="zoomV">1.0×</span></button>
+              <input type="range" id="zoom" min="1" max="4" step="0.1" value="1">
+            </label>
+            <label class="slider">
+              <button type="button" class="top" id="rollReset" title="Click to level the horizon"><b>Tilt horizon</b><span id="rollV">0°</span></button>
+              <input type="range" id="roll" min="-30" max="30" step="1" value="0">
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="gap: 10px">
         <h2>Saved shots</h2>
         <div class="shots" id="presets"></div>
-        <p class="note"><kbd>⇧</kbd>-click a shot to replace it with the current one.</p>
+        <p class="note">Click + to save where the camera points. Hover a shot and click × to delete it, <kbd>⌥</kbd>-click to replace it.</p>
       </div>
 
       <details class="card">
         <summary>Settings</summary>
         <div class="card-body">
           <label class="slider">
-            <span class="top"><b>Step size</b><span id="speedV">3°</span></span>
-            <input type="range" id="speed" min="1" max="10" value="3">
-            <span>How far the camera turns per arrow press. Hold to keep turning.</span>
+            <span class="top"><b>Joystick speed</b></span>
+            <input type="range" id="speed" min="1" max="10" value="5">
+            <span class="ends"><span>Slow</span><span>Fast</span></span>
+            <span>How fast the camera turns with the knob pushed all the way out.</span>
           </label>
           <label class="slider">
-            <span class="top"><b>Pace</b><span id="paceV">3</span></span>
+            <span class="top"><b>Follow me pace</b></span>
             <input type="range" id="pace" min="1" max="5" value="3">
-            <span>How fast Follow me catches up with you. Low is calmer, high keeps up with quick moves.</span>
+            <span class="ends"><span>Gentle</span><span>Quick</span></span>
+            <span>How fast Follow me catches up with you. Gentle is calmer, Quick keeps up with fast moves.</span>
           </label>
           <p class="note">Follow me here runs in this browser tab. Turn off ActiveTrack on the camera first, so the two don't fight.</p>
         </div>
@@ -186,13 +218,13 @@
     <span><kbd>Space</kbd> hold / free</span>
     <span><kbd>F</kbd> turn round</span>
     <span><kbd>L</kbd> level</span>
-    <span><kbd>1–4</kbd> saved shots</span>
+    <span><kbd>1–4</kbd> saved shots (<kbd>⌥</kbd> to replace)</span>
   </footer>
 </div>
 
 <script>
 const $ = (id) => document.getElementById(id);
-let S = null, dragging = null;
+let S = null, dragging = null, busy = null, busySince = 0;
 
 async function api(path, body) {
   try {
@@ -212,28 +244,62 @@ function render(s) {
   $("dot").classList.add("on");
   $("conn").textContent = "Connected · " + (s.pan > 90 ? "selfie side" : "front");
   $("zoomChip").textContent = s.zoom.toFixed(1) + "×";
-  $("flip").textContent = s.pan > 90 ? "Turn to front" : "Turn to selfie";
+  $("flipT").textContent = s.pan > 90 ? "Turn to front" : "Turn to selfie";
+  arrived(s);
   if (dragging !== "zoom") { $("zoom").value = s.zoom; $("zoomV").textContent = s.zoom.toFixed(1) + "×"; }
   if (dragging !== "roll") { $("roll").value = s.roll; $("rollV").textContent = s.roll + "°"; }
   $("zoom").min = s.ranges.zoom[0]; $("zoom").max = s.ranges.zoom[1];
   $("roll").min = s.ranges.roll[0]; $("roll").max = s.ranges.roll[1];
   renderMode();
+  renderShots(s);
+}
+
+// Saved shots: click goes there (or saves into an empty slot), ⌥-click replaces, × deletes.
+const X = '<svg width="8" height="8" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+let shotsKey = "";
+function renderShots(s) {
+  const key = JSON.stringify(s.presets);
+  if (key === shotsKey) return;           // don't rebuild under the pointer on every poll
+  shotsKey = key;
   const p = $("presets"); p.innerHTML = "";
   for (let i = 1; i <= 4; i++) {
-    const b = document.createElement("button"), has = s.presets[i];
-    b.textContent = has ? "Shot " + i : "+ Save as " + i; b.className = has ? "" : "empty";
-    b.title = has ? `Go to shot ${i}: pan ${has.pan.toFixed(0)}°, tilt ${has.tilt.toFixed(0)}°, ${has.zoom.toFixed(1)}× (⇧-click to replace)`
-                  : "Save the current shot here";
-    b.onclick = (e) => preset(i, e.shiftKey);
-    p.appendChild(b);
+    const has = s.presets[i], slot = document.createElement("div");
+    slot.className = "slot" + (has ? " filled" : "");
+    const go = document.createElement("button");
+    go.className = "go"; go.textContent = has ? i : "+";
+    go.title = has ? `Go to shot ${i}: pan ${has.pan.toFixed(0)}°, tilt ${has.tilt.toFixed(0)}°, ${has.zoom.toFixed(1)}×. ⌥-click to replace it.`
+                   : `Save the current shot as ${i}`;
+    go.onclick = (e) => preset(i, e.altKey || e.shiftKey);
+    slot.appendChild(go);
+    if (has) {
+      const del = document.createElement("button");
+      del.className = "del"; del.innerHTML = X; del.title = "Delete shot " + i; del.setAttribute("aria-label", "Delete shot " + i);
+      del.onclick = () => api("/api/preset/delete", { slot: i });
+      slot.appendChild(del);
+    }
+    p.appendChild(slot);
   }
+}
+
+// Turn and Level spin their icon until the camera gets there.
+function start(k) { busy = k; busySince = performance.now(); renderBusy(); poll(); }
+function arrived(s) {
+  if (!busy) return;
+  const t = performance.now() - busySince;
+  const near = !s.target || Math.hypot(s.pan - s.target[0], s.tilt - s.target[1]) < 4;
+  if ((near && t > 800) || t > 6000) { busy = null; renderBusy(); }
+}
+function renderBusy() {
+  $("flip").disabled = busy === "flip"; $("recentre").disabled = busy === "level";
+  $("flipS").textContent = busy === "flip" ? "Turning round…" : S && S.pan > 90 ? "Facing selfie" : "Facing front";
+  $("levelS").textContent = busy === "level" ? "Straightening…" : "Straight ahead";
 }
 
 // Framing: Follow me (face tracking in this tab), Hold shot (gimbal held), Free (released).
 const CAPTIONS = {
-  follow: "The page keeps your face in the middle of the shot.",
-  hold: "The camera stays exactly where you point it.",
-  free: "The camera moves on its own. Smoothest with the Pocket's own tracking.",
+  follow: "This page watches the picture and turns the camera to keep your face centred.",
+  hold: "The camera stays still where you left it. Point it with the joystick.",
+  free: "Pocket3Bar lets go of the camera, so it moves by itself: its own ActiveTrack, or it follows how you hold it.",
 };
 function mode() { return trackMode === "on" ? "follow" : S && S.hold ? "hold" : "free"; }
 function renderMode(note) {
@@ -262,34 +328,58 @@ function preset(i, save) {
   else if (S && S.presets[i]) { pauseTracking(); api("/api/preset/recall", { slot: i }); }
 }
 
-// press-and-hold movement
-let moveTimer = null;
-function startMove(dx, dy, el) {
-  stopMove();
-  pauseTracking();
-  el && el.classList.add("pressed");
-  const step = () => { const sp = +$("speed").value; api("/api/nudge", { pan: dx * sp, tilt: dy * sp }); };
-  step(); moveTimer = setInterval(step, 150);
+// Joystick, like the app: drag the knob (or press anywhere on the pad) and the camera turns
+// that way, faster the further out you go; let go and it springs back and stops.
+const joy = $("joy"), knob = $("knob"), REACH = (120 - 40) / 2 - 4;
+let joyVec = [0, 0], joyTimer = null, joyLast = 0, joyPointer = null;
+function joystick(x, y) {
+  joyVec = [x, y];
+  if (!joyTimer) { pauseTracking(); joyTimer = setInterval(sendJoy, 100); }
+  sendJoy();
 }
-function stopMove() {
-  clearInterval(moveTimer); moveTimer = null;
-  document.querySelectorAll(".pressed").forEach((b) => b.classList.remove("pressed"));
+function sendJoy() {
+  const now = performance.now();
+  if (now - joyLast < 80) return;
+  joyLast = now;
+  const top = (8 + +$("speed").value * 6) / Math.max(1, (S && S.zoom) || 1);
+  const curve = (v) => Math.sign(v) * Math.abs(v) ** 1.7 * top;
+  fetch("/api/glide", { method: "POST", headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ pan: curve(joyVec[0]), tilt: curve(joyVec[1]) }) }).catch(() => {});
 }
-document.querySelectorAll("[data-n]").forEach((b) => {
-  const [dx, dy] = b.dataset.n.split(",").map(Number);
-  b.addEventListener("pointerdown", (e) => { e.preventDefault(); startMove(dx, dy, b); });
-  ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => b.addEventListener(ev, stopMove));
+function joystickEnd() {
+  if (!joyTimer) return;
+  clearInterval(joyTimer); joyTimer = null; joyVec = [0, 0];
+  fetch("/api/glide", { method: "POST", headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ pan: 0, tilt: 0 }) }).catch(() => {});
+  setTimeout(() => api("/api/state"), 600);
+}
+function moveKnob(dx, dy) { knob.style.transform = `translate(${dx}px, ${dy}px)`; }
+function joyAt(e) {
+  const r = joy.getBoundingClientRect();
+  let dx = e.clientX - (r.left + r.width / 2), dy = e.clientY - (r.top + r.height / 2);
+  const d = Math.hypot(dx, dy);
+  if (d > REACH) { dx *= REACH / d; dy *= REACH / d; }
+  moveKnob(dx, dy);
+  joystick(dx / REACH, -dy / REACH);
+}
+joy.addEventListener("pointerdown", (e) => {
+  e.preventDefault(); joyPointer = e.pointerId; joy.setPointerCapture(e.pointerId);
+  joy.classList.add("active"); joyAt(e);
 });
-$("level").onclick = () => { pauseTracking(); api("/api/level", {}); };
-$("recentre").onclick = () => { pauseTracking(); api("/api/recentre", {}); };
-$("flip").onclick = () => { pauseTracking(); api("/api/flip", {}); };
+joy.addEventListener("pointermove", (e) => { if (e.pointerId === joyPointer) joyAt(e); });
+function joyRelease(e) {
+  if (e.pointerId !== joyPointer) return;
+  joyPointer = null; joy.classList.remove("active"); moveKnob(0, 0); joystickEnd();
+}
+["pointerup", "pointercancel", "lostpointercapture"].forEach((ev) => joy.addEventListener(ev, joyRelease));
+
+$("recentre").onclick = () => { start("level"); pauseTracking(); api("/api/recentre", {}); };
+$("flip").onclick = () => { start("flip"); pauseTracking(); api("/api/flip", {}); };
 
 // Step size and pace are remembered in this browser.
-for (const [k, fmt] of [["speed", (v) => v + "°"], ["pace", (v) => v]]) {
-  try { const v = localStorage.getItem("p3." + k); if (v) $(k).value = v; } catch {}
-  const show = () => ($(k + "V").textContent = fmt($(k).value));
-  show();
-  $(k).addEventListener("input", () => { show(); try { localStorage.setItem("p3." + k, $(k).value); } catch {} });
+for (const k of ["speed", "pace"]) {
+  try { const v = localStorage.getItem("p3." + k + "2"); if (v) $(k).value = v; } catch {}
+  $(k).addEventListener("input", () => { try { localStorage.setItem("p3." + k + "2", $(k).value); } catch {} });
 }
 
 for (const k of ["zoom", "roll"]) {
@@ -297,6 +387,7 @@ for (const k of ["zoom", "roll"]) {
   el.addEventListener("pointerdown", () => (dragging = k));
   el.addEventListener("pointerup", () => (dragging = null));
   el.addEventListener("input", () => {
+    if (k === "roll" && Math.abs(+el.value) <= 3) el.value = 0;   // snaps to level
     $(k + "V").textContent = k === "zoom" ? (+el.value).toFixed(1) + "×" : el.value + "°";
     api("/api/" + k, { [k]: +el.value });
   });
@@ -308,7 +399,7 @@ const KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDow
 const held = new Set();
 document.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT" && e.target.type !== "range") return;
-  if (KEYS[e.key]) { e.preventDefault(); if (!held.has(e.key)) { held.add(e.key); startMove(...KEYS[e.key]); } return; }
+  if (KEYS[e.key]) { e.preventDefault(); if (!held.has(e.key)) { held.add(e.key); keysMove(); } return; }
   if (e.repeat) return;
   if (e.key === "+" || e.key === "=") api("/api/zoom", { zoom: S.zoom + 0.2 });
   else if (e.key === "-" || e.key === "_") api("/api/zoom", { zoom: S.zoom - 0.2 });
@@ -316,9 +407,18 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "f" || e.key === "F") $("flip").click();
   else if (e.key === "t" || e.key === "T") setMode(mode() === "follow" ? "hold" : "follow");
   else if (e.key === " ") { e.preventDefault(); setMode(mode() === "hold" ? "free" : "hold"); }
-  else if (/^Digit[1-4]$/.test(e.code)) preset(+e.code.slice(5), e.shiftKey);
+  else if (/^Digit[1-4]$/.test(e.code)) preset(+e.code.slice(5), e.altKey || e.shiftKey);
 });
-document.addEventListener("keyup", (e) => { if (KEYS[e.key]) { held.delete(e.key); if (!held.size) stopMove(); } });
+document.addEventListener("keyup", (e) => { if (KEYS[e.key]) { held.delete(e.key); keysMove(); } });
+window.addEventListener("blur", () => { held.clear(); keysMove(); });
+// Arrow keys push the knob all the way out in their direction.
+function keysMove() {
+  let x = 0, y = 0;
+  for (const k of held) { x += KEYS[k][0]; y += KEYS[k][1]; }
+  if (!x && !y) { joy.classList.remove("active"); moveKnob(0, 0); return joystickEnd(); }
+  const d = Math.hypot(x, y); x /= d; y /= d;
+  joy.classList.add("active"); moveKnob(x * REACH, -y * REACH); joystick(x, y);
+}
 
 // optional live preview of the Pocket 3 feed
 async function startPreview() {
@@ -421,11 +521,11 @@ function step(now) {
   const pace = +$("pace").value;
   const zoom = (S && S.zoom) || 1;
   const ex = face.x + face.w / 2 - 0.5, ey = face.y + face.h / 2 - AIM_Y;
-  const START = 0.07, STOP = 0.025;
+  const START = 0.05, STOP = 0.02;
   movingX = Math.abs(ex) > (movingX ? STOP : START);
   movingY = Math.abs(ey) > (movingY ? STOP : START * 1.3);
-  const gain = 0.5 + pace * 0.3;               // 1/s: pace 1 → 0.8, 3 → 1.4, 5 → 2.0
-  const vmax = 6 + pace * 6;                   // deg/s cap
+  const gain = 0.8 + pace * 0.45;              // 1/s, same as the app
+  const vmax = 12 + pace * 10;                 // deg/s cap
   const lim = (x) => Math.max(-vmax, Math.min(vmax, x));
   const vpan = movingX ? panSign * lim(ex * (HFOV / zoom) * gain) : 0;
   const vtilt = movingY ? lim(-ey * (VFOV / zoom) * gain) : 0;
@@ -470,8 +570,14 @@ function drawOverlay() {
   g.strokeRect(ox + face.x * dw, oy + face.y * dh, face.w * dw, face.h * dh);
 }
 
-api("/api/state");
-setInterval(() => { if (!moveTimer && !dragging) api("/api/state"); }, 700);
+// Poll the camera: quickly while Turn or Level is on its way, else every 0.7 s.
+let pollTimer = null;
+function poll() {
+  clearTimeout(pollTimer);
+  if (!joyTimer && !dragging) api("/api/state");
+  pollTimer = setTimeout(poll, busy ? 350 : 700);
+}
+poll();
 </script>
 </body>
 </html>

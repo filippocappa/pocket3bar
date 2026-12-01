@@ -301,6 +301,10 @@ def handle(path, body):
                                 "tilt": s["target"][1] if s["target"] else s["tilt"],
                                 "zoom": s["zoom"], "roll": s["roll"]}
         save_presets(p)
+    elif path == "/api/preset/delete":
+        p = load_presets()
+        p.pop(str(body["slot"]), None)
+        save_presets(p)
     elif path == "/api/preset/recall":
         p = load_presets().get(str(body["slot"]))
         if not p:
