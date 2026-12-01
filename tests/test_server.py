@@ -114,6 +114,13 @@ class GimbalTest(CameraTest):
         self.assertLessEqual(stopped, 180)
 
 
+    def test_tracker_can_ask_for_a_quicker_ease(self):
+        server.gimbal.glide(20, 0, ease=0.1)
+        self.assertEqual(server.gimbal.ease, 0.1)
+        server.gimbal.glide(20, 0)                 # the joystick: the usual gentle ease
+        self.assertEqual(server.gimbal.ease, server.GLIDE_EASE)
+
+
 class LensAndPresetTest(CameraTest):
     def test_zoom_and_roll_are_clamped(self):
         self.assertEqual(server.handle("/api/zoom", {"zoom": 9})["zoom"], 4.0)

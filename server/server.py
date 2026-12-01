@@ -148,6 +148,7 @@ class Gimbal:
         self.cmd_vel = (0.0, 0.0)   # deg/s requested by the page
         self.vel = (0.0, 0.0)       # deg/s actually applied (eased)
         self.vel_time = 0.0         # when the page last sent a speed
+        self.ease = GLIDE_EASE
         # Travel (saved shots): pan, tilt, zoom and horizon ease together along a path.
         self.path = None
         threading.Thread(target=self._loop, daemon=True).start()
@@ -185,8 +186,10 @@ class Gimbal:
         pan, tilt = self.target or self.position()
         return self.goto(pan + 180 if pan <= 90 else pan - 180, tilt)
 
-    def glide(self, vpan, vtilt):
-        """Set a pan/tilt speed in deg/s; it lapses if not renewed within GLIDE_TIMEOUT."""
+    def glide(self, vpan, vtilt, ease=None):
+        """Set a pan/tilt speed in deg/s; it lapses if not renewed within GLIDE_TIMEOUT.
+        `ease` (s) is how gently speed changes: the face tracker asks for a quicker one
+        than the joystick, so it keeps up."""
         if self.target is None:
             self.ensure()
             p, t = self.position()
@@ -194,6 +197,7 @@ class Gimbal:
             self.hold = True
         self.path = None
         self.cmd_vel = (vpan, vtilt)
+        self.ease = clamp(ease, 0.05, 1.0) if ease else GLIDE_EASE
         self.vel_time = time.time()
 
     def release(self):
@@ -266,7 +270,7 @@ class Gimbal:
                         self._follow(path, now)
                         gliding = True
                     cmd = self.cmd_vel if now - self.vel_time < GLIDE_TIMEOUT else (0.0, 0.0)
-                    a = min(1.0, dt / GLIDE_EASE)          # ease speed changes in and out
+                    a = min(1.0, dt / self.ease)          # ease speed changes in and out
                     v = tuple(o + (c - o) * a for o, c in zip(self.vel, cmd))
                     self.vel = tuple(0.0 if abs(x) < 0.05 else x for x in v)
                     if self.vel != (0.0, 0.0) and self.target:
@@ -376,7 +380,8 @@ def handle(path, body):
         return state()
     if path == "/api/glide":
         # Face tracker: a pan/tilt speed in deg/s, renewed several times a second.
-        gimbal.glide(float(body.get("pan", 0)), float(body.get("tilt", 0)))
+        gimbal.glide(float(body.get("pan", 0)), float(body.get("tilt", 0)),
+                     float(body["ease"]) if body.get("ease") else None)
         return {"ok": True}
     if path == "/api/track":
         # Small relative step from the panel's face tracker. Kept light (no full state

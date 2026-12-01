@@ -163,6 +163,7 @@ final class Model: ObservableObject {
         }
     }
     var onGesture: (() -> Void)?
+    var onOpenDebug: (() -> Void)?
     @Published var autoOpen = UserDefaults.standard.object(forKey: "autoOpen") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoOpen, forKey: "autoOpen") }
     }
@@ -462,6 +463,26 @@ final class Model: ObservableObject {
 
 // MARK: - Face tracking (native)
 
+/// What Follow me saw in one look, for the debug window. Boxes and points are in the picture
+/// people see (0–1, top-left origin); things outside it fall outside 0–1.
+struct TrackDebug {
+    var image: CGImage?
+    var frameSize = CGSize(width: 16, height: 9), pictureSize = CGSize(width: 16, height: 9)
+    var faces: [(CGRect, Float)] = []
+    var face: CGRect?, eyes: CGPoint?
+    var bodies: [CGRect] = [], body: CGPoint?
+    var hands: [(joints: [CGPoint?], note: String, ok: Bool)] = []
+    var palmHeld = 0.0, palmNeeded = 1.0, gestures = false
+    var aim = CGPoint(x: 0.5, y: 0.38), dead = CGRect.zero
+    var ex: Double?, ey: Double?, vpan = 0.0, vtilt = 0.0
+    var state = "", following = false, mirrored = false, span = ""
+    var looks = 0.0, faceMs = 0.0, bodyMs: Double?, handMs: Double?
+}
+
+final class DebugFeed: ObservableObject {
+    @Published var d = TrackDebug()
+}
+
 final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     weak var model: Model?
     let session = AVCaptureSession()
@@ -486,6 +507,17 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var inCall = false
     private var lastHandLook = 0.0, palmSince: Double?, palmAt: CGPoint?, palmMiss = 0
     private var palmArmed = true, lastPalm = 0.0
+    private let PALM_HOLD = 1.0
+    // Lost at the edge of the picture: keep turning that way for a moment to find them.
+    private var search: (vpan: Double, until: Double)?
+    private var lastAim = CGPoint(x: 0.5, y: 0.38), lastVpan = 0.0, sent = (pan: 0.0, tilt: 0.0)
+    private let EASE = 0.12   // s: how quickly the gimbal changes speed for the tracker
+    // Debug window: everything it found, about 12 times a second. Costs nothing when closed.
+    var debugOn = false
+    var onDebug: ((TrackDebug) -> Void)?
+    private var dbg = TrackDebug(), lastDebugLog = 0.0
+    private var crop = (left: 0.0, top: 0.0, wv: 1.0, hv: 1.0)
+
     private var snap: ((Data?) -> Void)?, snapSkip = 0
     private lazy var ci = CIContext(options: [.cacheIntermediates: false])
     var onProblem: ((String?) -> Void)?    // nil = video is flowing
@@ -553,7 +585,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     /// Restart the camera if the preview or tracking still wants it.
     private func restartIfWanted(reattach: Bool, why: String) {
-        guard wantPreview || wantTracking || inCall else { return }
+        guard wantPreview || wantTracking || inCall || debugOn else { return }
         debugLog("restarting camera: \(why)")
         start(reattach: reattach) { [weak self] err in self?.onProblem?(err) }
     }
@@ -593,7 +625,7 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func stopIfUnused() {
         queue.async {
             if !self.wantTracking { self.glideStop(); self.face = nil; self.eyes = nil }
-            if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && !self.inCall && self.session.isRunning {
+            if !self.wantPreview && !self.wantTracking && !self.wantSnapshot && !self.inCall && !self.debugOn && self.session.isRunning {
                 self.session.stopRunning()
                 debugLog("session stopped")
             }
@@ -601,6 +633,17 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     /// Keep the camera open while another app (a call) has it on, to watch for a raised hand.
+    /// The debug window keeps the camera on and looks for everything, even with Follow me off.
+    func setDebug(_ on: Bool, _ feed: ((TrackDebug) -> Void)?) {
+        queue.async {
+            self.debugOn = on
+            self.onDebug = feed
+            self.dbg = TrackDebug()
+            debugLog(on ? "debug window open" : "debug window closed")
+            if on { self.start { _ in } } else { self.stopIfUnused() }
+        }
+    }
+
     func watchCall(_ on: Bool) {
         queue.async {
             guard on != self.inCall else { return }
@@ -712,10 +755,16 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         spanY = (portrait ? 95.0 : 53.0) * hv
         let shape = "\(Int(bw))x\(Int(bh))"
         if shape != lastShape { lastShape = shape; debugLog("video \(shape): tracking in the centred 16:9 crop (\(Int(spanX))° × \(Int(spanY))°)") }
-        let toView = { (p: CGPoint) in CGPoint(x: (Double(p.x) - left) / wv, y: (Double(p.y) - top) / hv) }
+        crop = (left, top, wv, hv)
+        // Vision only gets that picture (in portrait video the rest is black bars, and
+        // leaving them in makes people small in what it analyses), so its answers are
+        // already in the picture's coordinates. Cropping is free until Vision reads it.
+        let vis = CGRect(x: left * bw, y: (1 - top - hv) * bh, width: wv * bw, height: hv * bh)
+        let pic = CIImage(cvPixelBuffer: px).cropped(to: vis)
+            .transformed(by: CGAffineTransform(translationX: -vis.minX, y: -vis.minY))
 
-        if gestures { lookForPalm(px, now, toView) }
-        guard wantTracking else { return }
+        if gestures || debugOn { lookForPalm(pic, now) }
+        guard wantTracking || debugOn else { return }
 
         // Vision is the costly part. About 12 looks a second is plenty: the gimbal eases
         // between speeds anyway, and it leaves the Mac (and its fans) alone.
@@ -723,15 +772,21 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         guard dt >= 0.08 else { return }
         lastLook = now
 
+        let t0 = CACurrentMediaTime()
         let req = VNDetectFaceLandmarksRequest()
-        try? VNImageRequestHandler(cvPixelBuffer: px, options: [:]).perform([req])
+        try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
+        if debugOn {
+            dbg.faceMs = (CACurrentMediaTime() - t0) * 1000
+            dbg.looks = dbg.looks == 0 ? 1 / dt : dbg.looks * 0.8 + 0.2 / dt
+            dbg.faces = (req.results ?? []).map { o in
+                let b = o.boundingBox
+                return (CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height), o.confidence)
+            }
+        }
         let found = (req.results ?? []).map { o -> (CGRect, CGPoint) in
-            let b = o.boundingBox  // normalized, bottom-left origin, full frame
-            let full = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
-            let o0 = toView(full.origin)
-            let rect = CGRect(x: o0.x, y: o0.y, width: full.width / wv, height: full.height / hv)
-            let eyeFull = Tracker.eyePoint(o) ?? CGPoint(x: full.midX, y: full.minY + full.height * 0.38)
-            return (rect, toView(eyeFull))
+            let b = o.boundingBox  // normalized to the picture, bottom-left origin
+            let rect = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
+            return (rect, Tracker.eyePoint(o) ?? CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.38))
         }
         let seen = pick(found, now)
         if let (f, e) = seen {
@@ -742,30 +797,63 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             } else { face = f }
             if let pe = eyes { eyes = CGPoint(x: pe.x + (e.x - pe.x) * a, y: pe.y + (e.y - pe.y) * a) } else { eyes = e }
             lastSeen = now
-        } else if now - lastSeen > 0.8 { face = nil; eyes = nil }
+        } else if now - lastSeen > 0.8, eyes != nil {
+            // Gone. If they left at the side, they're probably just past it: keep turning
+            // that way for a moment (at least 15°/s) to find them again.
+            if mode == .on, abs(lastAim.x - 0.5) > 0.25, lastVpan != 0 {
+                search = ((lastVpan < 0 ? -1 : 1) * max(abs(lastVpan), 15), now + 1.5)
+            }
+            face = nil; eyes = nil
+        }
 
         // No face for a moment (looking away, or in profile): look for an upper body instead,
         // a few times a second, and pan with it. Tilt stays put: a body says little about
         // where the eyes are.
-        if seen == nil && mode == .on && now - lastSeen > 0.3 && now - lastBodyLook >= 0.2 {
+        if seen == nil && (mode == .on || debugOn) && now - lastSeen > 0.3 && now - lastBodyLook >= 0.2 {
             lastBodyLook = now
+            let t1 = CACurrentMediaTime()
             let b = VNDetectHumanRectanglesRequest()
             b.upperBodyOnly = true
-            try? VNImageRequestHandler(cvPixelBuffer: px, options: [:]).perform([b])
+            try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([b])
+            if debugOn {
+                dbg.bodyMs = (CACurrentMediaTime() - t1) * 1000
+                dbg.bodies = (b.results ?? []).map { o in
+                    CGRect(x: o.boundingBox.minX, y: 1 - o.boundingBox.maxY, width: o.boundingBox.width, height: o.boundingBox.height)
+                }
+            }
             let ref = body?.x ?? eyes?.x ?? 0.5
             if let o = (b.results ?? []).min(by: { abs($0.boundingBox.midX - ref) < abs($1.boundingBox.midX - ref) }) {
-                let p = toView(CGPoint(x: o.boundingBox.midX, y: 1 - o.boundingBox.maxY))
+                let p = CGPoint(x: o.boundingBox.midX, y: 1 - o.boundingBox.maxY)
                 body = body.map { CGPoint(x: $0.x + (p.x - $0.x) * 0.5, y: p.y) } ?? p
                 bodySeen = now
             }
         }
         if seen != nil || now - bodySeen > 0.6 { body = nil }
+        if seen != nil { dbg.bodies = []; dbg.bodyMs = nil }
 
+        var state: String
         if mode == .on {
-            if let e = eyes { checkDirection(now); step(now, aim: e, face: true, fresh: seen != nil) }
-            else if let b = body { step(now, aim: b, face: false, fresh: bodySeen == now) }
-            else { glideStop() }
-        } else { glideStop() }
+            if let e = eyes {
+                search = nil
+                checkDirection(now); step(now, aim: e, face: true, fresh: seen != nil)
+                state = seen != nil ? "Following your face" : "Face missed for a moment: keeping on"
+            } else if let b = body {
+                search = nil
+                step(now, aim: b, face: false, fresh: bodySeen == now)
+                state = "Face turned away: following your body"
+            } else if let s = search, now < s.until {
+                searchStep(now, s.vpan)
+                state = "Lost at the edge: looking " + ((s.vpan > 0) == (panSign > 0) ? "right" : "left")
+            } else {
+                search = nil
+                glideStop()
+                state = "No one in view: holding still"
+            }
+        } else {
+            glideStop()
+            state = mode == .paused ? "Paused while you point the camera" : "Follow me is off: only watching"
+        }
+        if debugOn { publishDebug(px, now, state, seen != nil) }
 
         if now - lastUI > 0.1 {
             lastUI = now
@@ -783,23 +871,29 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     private func center(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
 
-    /// Four looks a second (each takes 5–30 ms) for an open hand held still for 1.2 s. A wave moves, so saying
+    /// Four looks a second (each takes 5–30 ms) for an open hand held still for a second. A wave moves, so saying
     /// hello on a call doesn't count; the hand has to come down before it counts again.
-    private func lookForPalm(_ px: CVPixelBuffer, _ now: Double, _ toView: (CGPoint) -> CGPoint) {
+    private func lookForPalm(_ pic: CIImage, _ now: Double) {
         guard now - lastHandLook >= 0.25 else { return }
         lastHandLook = now
+        let t0 = CACurrentMediaTime()
         let req = VNDetectHumanHandPoseRequest()
         req.maximumHandCount = 2
-        try? VNImageRequestHandler(cvPixelBuffer: px, options: [:]).perform([req])
-        let palm = (req.results ?? []).compactMap { Tracker.openPalm($0, toView) }.first
-        guard let at = palm else {
+        try? VNImageRequestHandler(ciImage: pic, options: [:]).perform([req])
+        let checks = (req.results ?? []).map { Tracker.palmCheck($0) }
+        if debugOn {
+            dbg.handMs = (CACurrentMediaTime() - t0) * 1000
+            dbg.hands = checks.map { ($0.joints, $0.note, $0.wrist != nil) }
+        }
+        guard let at = checks.compactMap({ $0.wrist }).first else {
             palmMiss += 1
-            if palmMiss >= 2 { palmSince = nil; palmAt = nil; palmArmed = true }
+            if palmMiss >= 2 { palmSince = nil; palmAt = nil; palmArmed = true; dbg.palmHeld = 0 }
             return
         }
         palmMiss = 0
-        if let p = palmAt, hypot(at.x - p.x, at.y - p.y) < 0.06, let since = palmSince {
-            if palmArmed && now - since >= 1.2 && now - lastPalm > 3 {
+        if let p = palmAt, hypot(at.x - p.x, at.y - p.y) < 0.08, let since = palmSince {
+            dbg.palmHeld = palmArmed ? now - since : PALM_HOLD
+            if gestures && palmArmed && now - since >= PALM_HOLD && now - lastPalm > 3 {
                 palmArmed = false
                 lastPalm = now
                 debugLog("open hand: switching Follow me")
@@ -808,32 +902,43 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         } else {
             palmSince = now   // new, or moved: start counting again
             palmAt = at
+            dbg.palmHeld = 0
         }
     }
 
-    /// Where an open hand is (its wrist, in the picture's top-left coordinates), if this
-    /// is one: four fingers straight and pointing up, thumb out, big enough to be close.
-    static func openPalm(_ h: VNHumanHandPoseObservation, _ toView: (CGPoint) -> CGPoint) -> CGPoint? {
-        guard let pts = try? h.recognizedPoints(.all) else { return nil }
+    static let handJoints: [VNHumanHandPoseObservation.JointName] = [
+        .wrist, .thumbCMC, .thumbMP, .thumbIP, .thumbTip, .indexMCP, .indexPIP, .indexDIP, .indexTip,
+        .middleMCP, .middlePIP, .middleDIP, .middleTip, .ringMCP, .ringPIP, .ringDIP, .ringTip,
+        .littleMCP, .littlePIP, .littleDIP, .littleTip]
+
+    /// Is this an open hand: four fingers straight and pointing up, close enough? (The thumb
+    /// is left out: Vision often places its joints badly when it's spread sideways.) Returns
+    /// the wrist if so, a note saying why not, and the joints for the debug window (all in
+    /// the picture's top-left coordinates).
+    static func palmCheck(_ h: VNHumanHandPoseObservation) -> (wrist: CGPoint?, note: String, joints: [CGPoint?]) {
+        let pts = (try? h.recognizedPoints(.all)) ?? [:]
+        let joints: [CGPoint?] = handJoints.map { j in
+            pts[j].flatMap { $0.confidence > 0.2 ? CGPoint(x: $0.location.x, y: 1 - $0.location.y) : nil }
+        }
         func pt(_ j: VNHumanHandPoseObservation.JointName) -> CGPoint? {
-            guard let p = pts[j], p.confidence > 0.3 else { return nil }
-            return toView(CGPoint(x: p.location.x, y: 1 - p.location.y))
+            guard let p = pts[j], p.confidence > 0.2 else { return nil }
+            return CGPoint(x: p.location.x, y: 1 - p.location.y)
         }
         func dist(_ a: CGPoint, _ b: CGPoint) -> Double { hypot(a.x - b.x, a.y - b.y) }
-        guard let wrist = pt(.wrist), (0...1).contains(wrist.x), (0...1).contains(wrist.y) else { return nil }
-        let fingers: [(VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] =
-            [(.indexTip, .indexPIP), (.middleTip, .middlePIP), (.ringTip, .ringPIP), (.littleTip, .littlePIP)]
+        func no(_ why: String) -> (CGPoint?, String, [CGPoint?]) { (nil, why, joints) }
+        guard let wrist = pt(.wrist) else { return no("can't see the wrist") }
+        let fingers: [(String, VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName)] =
+            [("index", .indexTip, .indexPIP), ("middle", .middleTip, .middlePIP),
+             ("ring", .ringTip, .ringPIP), ("little", .littleTip, .littlePIP)]
         var reach = 0.0
-        for (tip, pip) in fingers {
-            guard let t = pt(tip), let m = pt(pip),
-                  dist(t, wrist) > dist(m, wrist) * 1.2,   // straight, not curled
-                  t.y < wrist.y - 0.02                      // pointing up
-            else { return nil }
+        for (name, tip, pip) in fingers {
+            guard let t = pt(tip), let m = pt(pip) else { return no("can't see the \(name) finger") }
+            guard dist(t, wrist) > dist(m, wrist) * 1.15 else { return no("\(name) finger bent") }
+            guard t.y < wrist.y - 0.02 else { return no("fingers not pointing up") }
             reach = max(reach, dist(t, wrist))
         }
-        guard let tt = pt(.thumbTip), let tm = pt(.thumbMP), let im = pt(.indexMCP),
-              dist(tt, im) > dist(tm, im) else { return nil }   // thumb out, not tucked in
-        return reach > 0.12 ? wrist : nil   // someone in the background is too small
+        guard reach > 0.08 else { return no(String(format: "too far away (size %.2f, needs 0.08)", reach)) }
+        return (wrist, "open hand", joints)
     }
 
     /// Midpoint between the pupils (or eye outlines), in normalized top-left coordinates.
@@ -869,7 +974,8 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let START = 0.05, STOP = 0.02
         movingX = abs(ex) > (movingX ? STOP : START)
         movingY = face && abs(ey) > (movingY ? STOP : START * 1.3)
-        let gain = 0.8 + pace * 0.45, vmax = 12 + pace * 10   // pace 3: 2.15/s, up to 42 deg/s
+        lastAim = e
+        let gain = 1.0 + pace * 0.55, vmax = 15 + pace * 12   // pace 3: 2.65/s, up to 51 deg/s
         // Near the edge, hurry (up to 1.6x) so nobody walks out of the picture.
         let boost = { (d: Double) in 1 + max(0, abs(d) - 0.25) * 3 }
         let lim = { (x: Double, k: Double) in max(-vmax * k, min(vmax * k, x)) }
@@ -881,13 +987,63 @@ final class Tracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         lastStep = now
         busy = true
         if face && vpan != 0 && pending == nil { pending = (ex, now) }
-        API.send("api/glide", ["pan": vpan, "tilt": vtilt]) { [weak self] in self?.queue.async { self?.busy = false } }
+        if vpan != 0 { lastVpan = vpan }
+        sent = (vpan, vtilt)
+        API.send("api/glide", ["pan": vpan, "tilt": vtilt, "ease": EASE]) { [weak self] in self?.queue.async { self?.busy = false } }
+    }
+
+    private func searchStep(_ now: Double, _ vpan: Double) {
+        guard !busy, now - lastStep >= 0.1 else { return }
+        lastStep = now
+        busy = true
+        gliding = true
+        sent = (vpan, 0)
+        API.send("api/glide", ["pan": vpan, "tilt": 0, "ease": EASE]) { [weak self] in self?.queue.async { self?.busy = false } }
     }
 
     private func glideStop() {
         guard gliding else { return }
         gliding = false; movingX = false; movingY = false
-        API.send("api/glide", ["pan": 0, "tilt": 0])
+        sent = (0, 0)
+        API.send("api/glide", ["pan": 0, "tilt": 0, "ease": EASE])
+    }
+
+    /// Hand the debug window a picture of the whole frame and what was found in it.
+    private func publishDebug(_ px: CVPixelBuffer, _ now: Double, _ state: String, _ fresh: Bool) {
+        // Only the part people see: in the Pocket's portrait format the rest is black bars.
+        let img = CIImage(cvPixelBuffer: px), e = img.extent
+        let vis = CGRect(x: crop.left * e.width, y: (1 - crop.top - crop.hv) * e.height,
+                         width: crop.wv * e.width, height: crop.hv * e.height)
+        let k = 640 / max(vis.width, vis.height)
+        dbg.image = ci.createCGImage(img.transformed(by: CGAffineTransform(scaleX: k, y: k)),
+                                     from: CGRect(x: vis.minX * k, y: vis.minY * k, width: vis.width * k, height: vis.height * k))
+        dbg.frameSize = e.size
+        dbg.pictureSize = vis.size
+        dbg.face = face
+        dbg.eyes = eyes
+        dbg.body = body
+        dbg.aim = CGPoint(x: 0.5, y: EYE_Y)
+        dbg.dead = CGRect(x: 0.45, y: EYE_Y - 0.065, width: 0.1, height: 0.13)
+        let aim = eyes ?? body
+        dbg.ex = aim.map { Double($0.x) - 0.5 }
+        dbg.ey = eyes.map { Double($0.y) - EYE_Y }
+        dbg.vpan = sent.pan; dbg.vtilt = sent.tilt
+        dbg.state = state
+        dbg.following = mode == .on
+        dbg.mirrored = panSign < 0
+        dbg.gestures = gestures
+        dbg.palmNeeded = PALM_HOLD
+        dbg.span = String(format: "%.0f° × %.0f°", spanX / zoom, spanY / zoom)
+        let d = dbg
+        DispatchQueue.main.async { self.onDebug?(d) }
+        if now - lastDebugLog > 1 {
+            lastDebugLog = now
+            debugLog(String(format: "debug: %@ | faces %d (%@) | box %@ | ex %@ | speed %.1f/%.1f | %.0f looks/s, face %.0f ms | hands: %@",
+                            state, d.faces.count, fresh ? "seen" : "not seen",
+                            d.face.map { String(format: "x %.2f y %.2f w %.2f h %.2f", $0.minX, $0.minY, $0.width, $0.height) } ?? "-",
+                            d.ex.map { String(format: "%+.2f", $0) } ?? "-", d.vpan, d.vtilt, d.looks, d.faceMs,
+                            d.hands.isEmpty ? "none" : d.hands.map { $0.note }.joined(separator: "; ")))
+        }
     }
 
     // If panning keeps pushing the face further off-centre, the image is mirrored.
@@ -1245,6 +1401,12 @@ struct PanelView: View {
             HStack(spacing: 6) {
                 ForEach(1...4, id: \.self) { i in ShotSlot(m: m, i: i, p: s.presets[String(i)]) }
             }
+            if s.presets.isEmpty {
+                Text("A shot remembers where the camera points, its zoom and horizon. Click + to save the one you have now; click it later and the camera goes back there.")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
+            }
         }
     }
 
@@ -1406,8 +1568,11 @@ struct SettingsPage: View {
                      "How fast the camera turns with the knob pushed all the way out.")
             }
             card {
-                ends("Follow me pace", $m.pace, 1...5, "Gentle", "Quick",
-                     "How fast the camera catches up when you move. Gentle is calmer; Quick keeps up with fast moves but can look jumpy.")
+                VStack(alignment: .leading, spacing: 8) {
+                    ends("Follow me pace", $m.pace, 1...5, "Gentle", "Quick",
+                         "How fast the camera catches up when you move. Gentle is calmer; Quick keeps up with fast moves but can look jumpy.")
+                    Button("See what Follow me sees…") { m.onOpenDebug?() }.controlSize(.small)
+                }
             }
             card {
                 VStack(spacing: 10) {
@@ -1644,6 +1809,155 @@ final class HUD {   // main thread only
     }
 }
 
+struct DebugView: View {
+    @ObservedObject var feed: DebugFeed
+    @ObservedObject var m: Model
+
+    var body: some View {
+        let d = feed.d
+        HStack(alignment: .top, spacing: 0) {
+            GeometryReader { g in
+                let fs = d.pictureSize
+                let k = min(g.size.width / fs.width, g.size.height / fs.height)
+                let w = fs.width * k, h = fs.height * k
+                ZStack(alignment: .topLeading) {
+                    Color.black
+                    if let img = d.image {
+                        Image(decorative: img, scale: 1).resizable().frame(width: w, height: h)
+                    } else {
+                        Text("Waiting for the camera…").foregroundStyle(.white.opacity(0.7))
+                            .frame(width: w, height: h)
+                    }
+                    Canvas { c, _ in draw(c, d, CGSize(width: w, height: h)) }
+                        .frame(width: w, height: h)
+                }
+                .frame(width: w, height: h)
+                .frame(width: g.size.width, height: g.size.height)
+            }
+            .background(Color.black)
+            stats(d).frame(width: 290)
+        }
+        .frame(minWidth: 720, minHeight: 440)
+    }
+
+    private func draw(_ c: GraphicsContext, _ d: TrackDebug, _ s: CGSize) {
+        func P(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * s.width, y: p.y * s.height) }
+        func R(_ r: CGRect) -> CGRect { CGRect(x: r.minX * s.width, y: r.minY * s.height, width: r.width * s.width, height: r.height * s.height) }
+        // Where it aims the eyes, and the box where it doesn't bother moving.
+        let dead = R(d.dead)
+        c.stroke(Path(dead), with: .color(.yellow.opacity(0.7)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+        let a = P(d.aim)
+        var cross = Path()
+        cross.move(to: CGPoint(x: a.x - 10, y: a.y)); cross.addLine(to: CGPoint(x: a.x + 10, y: a.y))
+        cross.move(to: CGPoint(x: a.x, y: a.y - 10)); cross.addLine(to: CGPoint(x: a.x, y: a.y + 10))
+        c.stroke(cross, with: .color(.yellow), lineWidth: 1.5)
+        // Every face it found, with how sure it is.
+        for (r, conf) in d.faces {
+            let rr = R(r)
+            c.stroke(Path(roundedRect: rr, cornerRadius: 4), with: .color(.white.opacity(0.6)), lineWidth: 1)
+            c.draw(Text(String(format: "%.0f%%", conf * 100)).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white),
+                   at: CGPoint(x: rr.minX, y: rr.maxY + 2), anchor: .topLeading)
+        }
+        if let f = d.face {
+            c.stroke(Path(roundedRect: R(f), cornerRadius: 4), with: .color(.green), lineWidth: 2.5)
+        }
+        // Bodies (used when the face is turned away).
+        for b in d.bodies {
+            c.stroke(Path(roundedRect: R(b), cornerRadius: 4), with: .color(.blue.opacity(0.8)), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+        }
+        let target = d.eyes.map { ($0, Color.green) } ?? d.body.map { ($0, Color.blue) }
+        if let (p, col) = target {
+            let e = P(p)
+            c.fill(Path(ellipseIn: CGRect(x: e.x - 5, y: e.y - 5, width: 10, height: 10)), with: .color(col))
+            var line = Path(); line.move(to: e); line.addLine(to: a)
+            c.stroke(line, with: .color(col.opacity(0.8)), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+        }
+        // Hands: the skeleton, green if it counts as an open hand.
+        let bones: [[Int]] = [[0, 1, 2, 3, 4], [0, 5, 6, 7, 8], [0, 9, 10, 11, 12], [0, 13, 14, 15, 16], [0, 17, 18, 19, 20]]
+        for hand in d.hands {
+            let col: Color = hand.ok ? .green : .orange
+            for chain in bones {
+                var p = Path(); var started = false
+                for i in chain {
+                    guard let j = hand.joints[i] else { started = false; continue }
+                    if started { p.addLine(to: P(j)) } else { p.move(to: P(j)); started = true }
+                }
+                c.stroke(p, with: .color(col), lineWidth: 2)
+            }
+            for j in hand.joints.compactMap({ $0 }) {
+                let q = P(j)
+                c.fill(Path(ellipseIn: CGRect(x: q.x - 2.5, y: q.y - 2.5, width: 5, height: 5)), with: .color(col))
+            }
+            if let w = hand.joints[0] {
+                c.draw(Text(hand.note).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white),
+                       at: CGPoint(x: P(w).x, y: P(w).y + 8), anchor: .top)
+            }
+        }
+    }
+
+    private func row(_ k: String, _ v: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(k).foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Text(v).multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func stats(_ d: TrackDebug) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                    Circle().fill(d.face != nil ? Color.green : d.body != nil ? Color.blue : Color.orange).frame(width: 8, height: 8)
+                    Text(d.state.isEmpty ? "Starting…" : d.state).font(.system(size: 13, weight: .semibold))
+                }
+                Toggle("Follow me", isOn: Binding(get: { m.trackMode == .on },
+                                                  set: { m.setTracking($0 ? .on : .off) }))
+                    .toggleStyle(.switch).controlSize(.small)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Face").font(.system(size: 11, weight: .semibold))
+                    row("faces found", d.faces.isEmpty ? "none" : d.faces.map { String(format: "%.0f%%", $0.1 * 100) }.joined(separator: ", "))
+                    row("off target x", d.ex.map { String(format: "%+.2f", $0) } ?? "–")
+                    row("off target y", d.ey.map { String(format: "%+.2f", $0) } ?? "–")
+                    row("speed sent", String(format: "pan %.1f°/s  tilt %.1f°/s", d.vpan, d.vtilt))
+                    row("looks", String(format: "%.0f a second, %.0f ms each", d.looks, d.faceMs))
+                    if let b = d.bodyMs { row("body look", String(format: "%.0f ms, %d found", b, d.bodies.count)) }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Hand gesture").font(.system(size: 11, weight: .semibold))
+                    row("gestures", d.gestures ? "on" : "off (Settings)")
+                    row("hands found", d.hands.isEmpty ? "none" : "\(d.hands.count)")
+                    ForEach(Array(d.hands.enumerated()), id: \.offset) { _, h in
+                        Text("• " + h.note).foregroundStyle(h.ok ? .green : .orange)
+                    }
+                    ProgressView(value: min(d.palmHeld, d.palmNeeded), total: d.palmNeeded)
+                        .controlSize(.small)
+                    if let ms = d.handMs { row("hand look", String(format: "%.0f ms, 4 a second", ms)) }
+                    Text("Hold an open hand still, fingers up, for a second.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Camera").font(.system(size: 11, weight: .semibold))
+                    row("video", String(format: "%.0f × %.0f", d.frameSize.width, d.frameSize.height))
+                    row("real picture", String(format: "%.0f × %.0f", d.pictureSize.width, d.pictureSize.height))
+                    row("view", d.span)
+                    row("pan direction", d.mirrored ? "flipped" : "normal")
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Green box: the face it follows. Grey: other faces. Yellow cross: where it puts your eyes; inside the dashed yellow box it doesn't move. Blue: bodies. Orange hand: seen, but not an open hand (the note says why); green: open hand.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Button("Open log") {
+                    NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser
+                        .appendingPathComponent("Library/Logs/Pocket3Bar.log"))
+                }.controlSize(.small)
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .padding(14)
+        }
+    }
+}
+
 struct HUDView: View {
     let text: String, symbol: String
     var body: some View {
@@ -1667,6 +1981,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var model: Model!
     var hotkeys: HotKeys?
     let hud = HUD()
+    var debugWindow: NSWindow?
+    let debugFeed = DebugFeed()
 
     func applicationWillFinishLaunching(_ n: Notification) {
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleURL(_:reply:)),
@@ -1681,6 +1997,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             model.onMeetingStart = { [weak self] in self?.show() }
             model.onHotkeysChange = { [weak self] in self?.installHotkeys() }
             model.onGesture = { [weak self] in self?.perform("toggle-follow") }
+            model.onOpenDebug = { [weak self] in self?.openDebug() }
         }
         installHotkeys()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -1770,6 +2087,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if (n.object as? NSWindow) === panel { hide() }
     }
 
+    func windowWillClose(_ n: Notification) {
+        guard let w = n.object as? NSWindow, w === debugWindow else { return }
+        MainActor.assumeIsolated { model.tracker.setDebug(false, nil) }
+        debugWindow = nil
+    }
+
+    /// "What Follow me sees": the whole camera frame with everything it found drawn on top.
+    func openDebug() {
+        hide()
+        NSApp.activate(ignoringOtherApps: true)
+        if let w = debugWindow { w.makeKeyAndOrderFront(nil); return }
+        MainActor.assumeIsolated {
+            let feed = debugFeed
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 560),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            w.title = "Follow me: what it sees"
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: DebugView(feed: feed, m: model))
+            w.center()
+            w.delegate = self
+            debugWindow = w
+            w.makeKeyAndOrderFront(nil)
+            model.tracker.setDebug(true) { [weak feed] d in feed?.d = d }
+        }
+    }
+
     func openSettings() {
         show()
         MainActor.assumeIsolated { model.showSettings = true }
@@ -1794,6 +2137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             switch (parts.first ?? "", parts.count > 1 ? parts[1] : nil) {
             case ("show", _): show()
             case ("settings", _): openSettings()
+            case ("debug", _): openDebug()
             case ("follow", _), ("track", nil), ("track", "on"):
                 m.setFraming(.follow); say("Follow me", "person.crop.square.badge.video")
             case ("hold", _), ("track", "off"), ("track-off", _):
