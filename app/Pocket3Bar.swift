@@ -273,16 +273,25 @@ final class Model: ObservableObject {
             var got: [ScanStop] = []
             for (i, p) in pans.enumerated() {
                 room.status = "Looking round: \(i + 1) of \(pans.count)…"
-                await run("api/goto", ["pan": p, "tilt": 0])
                 // Wait until it's really there (the first move can be most of a turn; "moving"
                 // can still say false just after the request), then let the picture settle.
-                let t0 = CACurrentMediaTime()
-                repeat {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                // Check again after settling: once a stop meant for 190° was taken at 208°, which
+                // doubled everything at its joins. If it isn't there, send it again (twice at most).
+                var at = (p, 0.0)
+                for attempt in 0..<3 {
+                    await run("api/goto", ["pan": p, "tilt": 0])
+                    let t0 = CACurrentMediaTime()
+                    repeat {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        await run(nil)
+                    } while ((state?.moving ?? false) || abs((state?.pan ?? p) - p) > 1.5) && CACurrentMediaTime() - t0 < 10
+                    let waited = CACurrentMediaTime() - t0
+                    try? await Task.sleep(nanoseconds: 1_600_000_000)   // picture and focus settle
                     await run(nil)
-                } while ((state?.moving ?? false) || abs((state?.pan ?? p) - p) > 1.5) && CACurrentMediaTime() - t0 < 10
-                try? await Task.sleep(nanoseconds: 1_600_000_000)   // picture and focus settle
-                let at = (state?.pan ?? p, state?.tilt ?? 0)
+                    at = (state?.pan ?? p, state?.tilt ?? 0)
+                    if abs(at.0 - p) <= 2 { break }
+                    debugLog(String(format: "room scan: asked for %.0f°, still at %.1f° after %.1f s (try %d)", p, at.0, waited + 1.6, attempt + 1))
+                }
                 let t = tracker
                 let (img, edges) = await withCheckedContinuation { c in t.grab { c.resume(returning: ($0, $1)) } }
                 if let img {
@@ -2621,10 +2630,11 @@ final class Room: ObservableObject {
     @Published var show3D = false
 }
 
-/// The camera's view across the whole frame's width: a 10° pan moves the picture by 145 of its
-/// 1219 pixels (measured), so about 72°.
+/// The camera's view across the whole frame's width: about 79°, from how well neighbouring
+/// room-scan pictures line up (the best-matching pairs agree within a degree; an earlier
+/// estimate from one 10° pan gave 72°).
 enum Lens {
-    static let halfWidth = tan(36 * Double.pi / 180)
+    static let halfWidth = tan(39.5 * Double.pi / 180)
     /// tan of half the 16:9 picture's width and height at 1×. In portrait video the picture is
     /// the frame's full width; in landscape the frame is the picture (assumed: its long side
     /// sees as far as the portrait frame's long side).
@@ -2724,13 +2734,21 @@ enum Depth {
         return files.filter { $0.pathExtension == "json" }.compactMap { url -> ScanStop? in
             guard let d = try? Data(contentsOf: url),
                   let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                  let pan = m["pan"] as? Double, let tilt = m["tilt"] as? Double, let half = m["half"] as? Double,
+                  let pan = m["pan"] as? Double, let tilt = m["tilt"] as? Double,
                   let src = CGImageSourceCreateWithURL(url.deletingPathExtension().appendingPathExtension("jpg") as CFURL, nil),
-                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+                  // A copy in memory: the file is replaced when the 3D is built again.
+                  let ctx = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+            else { return nil }
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
+            guard let copy = ctx.makeImage() else { return nil }
             let edges = (m["edges"] as? [[Double]] ?? []).filter { $0.count == 5 }.map {
                 Edge(a: CGPoint(x: $0[0], y: $0[1]), b: CGPoint(x: $0[2], y: $0[3]), vertical: $0[4] > 0)
             }
-            return ScanStop(pan: pan, tilt: tilt, image: img, edges: edges, half: half)
+            // How wide it sees is the lens's current figure, not what was known at the scan.
+            let half = Lens.picture(portrait: m["portrait"] as? Bool ?? true).x
+            return ScanStop(pan: pan, tilt: tilt, image: copy, edges: edges, half: half)
         }.sorted { $0.pan < $1.pan }
     }
 
@@ -2768,7 +2786,7 @@ enum Depth {
             CGImageDestinationAddImage(d, img, nil); CGImageDestinationFinalize(d)
         }
         write(s.image, "view\(name).jpg", "public.jpeg" as CFString)
-        let meta: [String: Any] = ["pan": s.pan, "tilt": s.tilt, "half": s.half,
+        let meta: [String: Any] = ["pan": s.pan, "tilt": s.tilt, "portrait": s.half == Lens.picture(portrait: true).x,
                                    "edges": s.edges.map { [$0.a.x, $0.a.y, $0.b.x, $0.b.y, $0.vertical ? 1 : 0] }]
         if let j = try? JSONSerialization.data(withJSONObject: meta) {
             try? j.write(to: scanDir.appendingPathComponent("view\(name).json"))
@@ -2791,7 +2809,69 @@ enum Depth {
     /// nearness is relative to each picture, so each view is scaled to match its neighbour
     /// where they see the same directions. Each point comes from the view that looked most
     /// directly at it.
-    static func build(_ stops: [ScanStop]) throws -> RoomCloud {
+    /// The gimbal's reported pan can be a degree or so off at a stop, which shows as things
+    /// doubled where two pictures meet. Line each picture up with its neighbour (the turn
+    /// that makes them match best, within ±3° of the reported one), outwards from the middle.
+    static func alignPans(_ stops: [ScanStop]) -> [ScanStop] {
+        guard stops.count > 1, let T = stops.first?.half else { return stops }
+        let W = 320, H = 180, asp = Double(H) / Double(W)
+        let grays: [[Float]] = stops.map { s in
+            var px = [UInt8](repeating: 0, count: W * H)
+            if let c = CGContext(data: &px, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W,
+                                 space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) {
+                c.interpolationQuality = .high
+                c.draw(s.image, in: CGRect(x: 0, y: 0, width: W, height: H))
+            }
+            return px.map(Float.init)
+        }
+        func match(_ a: Int, _ b: Int, _ turn: Double) -> Double {
+            let d = turn * .pi / 180, cd = cos(d), sd = sin(d), ga = grays[a], gb = grays[b]
+            var n: Float = 0, sx: Float = 0, sy: Float = 0, sxx: Float = 0, syy: Float = 0, sxy: Float = 0
+            for py in stride(from: 4, to: H - 4, by: 3) {
+                for px in stride(from: 4, to: W - 4, by: 3) {
+                    let rx = (Double(px) / Double(W) - 0.5) * 2 * T, ry = -(Double(py) / Double(H) - 0.5) * 2 * T * asp
+                    let bx = rx * cd - sd, bz = rx * sd + cd
+                    guard bz > 0.1 else { continue }
+                    let x = ((bx / bz) / (2 * T) + 0.5) * Double(W), y = (0.5 - (ry / bz) / (2 * T * asp)) * Double(H)
+                    guard x >= 0, y >= 0, x < Double(W - 1), y < Double(H - 1) else { continue }
+                    let x0 = Int(x), y0 = Int(y), fx = Float(x - Double(x0)), fy = Float(y - Double(y0))
+                    let v = (gb[y0 * W + x0] * (1 - fx) + gb[y0 * W + x0 + 1] * fx) * (1 - fy)
+                          + (gb[(y0 + 1) * W + x0] * (1 - fx) + gb[(y0 + 1) * W + x0 + 1] * fx) * fy
+                    let u = ga[py * W + px]
+                    n += 1; sx += u; sy += v; sxx += u * u; syy += v * v; sxy += u * v
+                }
+            }
+            guard n > 200 else { return -1 }
+            let cov = sxy / n - sx / n * sy / n, va = sxx / n - sx / n * sx / n, vb = syy / n - sy / n * sy / n
+            return Double(cov / max(1e-6, (va * vb).squareRoot()))
+        }
+        // The turn from picture i-1 to i, where the pictures say so clearly.
+        var turns = (1..<stops.count).map { stops[$0].pan - stops[$0 - 1].pan }
+        var notes: [String] = []
+        for i in 1..<stops.count {
+            let reported = turns[i - 1]
+            var best = (turn: reported, m: match(i - 1, i, reported))
+            for t in stride(from: reported - 3, through: reported + 3, by: 0.1) {
+                let m = match(i - 1, i, t)
+                if m > best.m { best = (t, m) }
+            }
+            let clear = best.m > 0.6 && abs(best.turn - reported) < 2.9   // not stuck at the edge of the search
+            if clear { turns[i - 1] = best.turn }
+            notes.append(String(format: "%.0f°%@%+.1f (%.2f)", stops[i].pan, clear ? "" : " kept ", best.turn - reported, best.m))
+        }
+        let mid = stops.count / 2
+        var pans = stops.map(\.pan)
+        for i in stride(from: mid + 1, to: stops.count, by: 1) { pans[i] = pans[i - 1] + turns[i - 1] }
+        for i in stride(from: mid - 1, through: 0, by: -1) { pans[i] = pans[i + 1] - turns[i] }
+        debugLog("room 3D: lined up " + notes.joined(separator: ", "))
+        return stops.indices.map { i in
+            let s = stops[i]
+            return ScanStop(pan: pans[i], tilt: s.tilt, image: s.image, edges: s.edges, half: s.half)
+        }
+    }
+
+    static func build(_ given: [ScanStop]) throws -> RoomCloud {
+        let stops = alignPans(given)
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .all
         let model = try VNCoreMLModel(for: MLModel(contentsOf: compiled, configuration: cfg))
@@ -2802,8 +2882,12 @@ enum Depth {
             var a: Float = 1.833, b: Float = 0.167   // nearness → 1/metres: 1 → 0.5 m, 0 → 6 m
         }
         var views: [View] = []
-        try? FileManager.default.removeItem(at: scanDir)
+        // The last scan's files are replaced afterwards, not before: they may be what's being rebuilt.
+        let old = (try? FileManager.default.contentsOfDirectory(at: scanDir, includingPropertiesForKeys: nil)) ?? []
+        var kept = Set<String>()
         for s in stops {
+            let name = String(format: "%+04.0f", s.pan)
+            kept.formUnion(["view\(name).jpg", "view\(name).json", "depth\(name).png"])
             guard let m = map(model, s.image) else { continue }
             let w = s.image.width, h = s.image.height
             var rgb = [UInt8](repeating: 0, count: w * h * 4)
@@ -2814,6 +2898,7 @@ enum Depth {
             views.append(View(s: s, map: m, rgb: rgb, aspect: Double(h) / Double(w), yaw: (s.pan - mid) * .pi / 180))
             save(s, m)
         }
+        for f in old where !kept.contains(f.lastPathComponent) { try? FileManager.default.removeItem(at: f) }
         guard !views.isEmpty else { throw Failure(errorDescription: "the depth model gave nothing back.") }
 
         // Direction of (u, v) in a view, in the room, and back again.
