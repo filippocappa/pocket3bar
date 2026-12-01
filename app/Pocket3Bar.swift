@@ -2778,6 +2778,7 @@ struct ShotBackground: ViewModifier {
 /// The settings page inside the menu: Back returns to the controls.
 struct SettingsPage: View {
     @ObservedObject var m: Model
+    @State private var showKeys = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -2795,71 +2796,67 @@ struct SettingsPage: View {
             .padding(.horizontal, 4)
 
             card {
-                ends("Joystick speed", $m.speed, 1...10, "Slow", "Fast",
-                     "How fast the camera turns with the knob pushed all the way out.")
-            }
-            card {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
+                    ends("Joystick speed", $m.speed, 1...10, "Slow", "Fast",
+                         "How fast the camera turns with the knob pushed all the way out.")
                     ends("Follow me pace", $m.pace, 1...5, "Gentle", "Quick",
-                         "How fast the camera catches up when you move. Gentle is calmer; Quick keeps up with fast moves but can look jumpy.")
+                         "How fast the camera catches up when you move. Quick keeps up with fast moves but can look jumpy.")
                     ends("Eye line", $m.eyeLine, 0.33...0.50, "Higher", "Middle",
-                         "Where Follow me keeps your eyes in the picture. Higher is the classic portrait look; towards the middle is easier to stay in.",
+                         "Where Follow me keeps your eyes. Higher is the classic portrait look; the middle is easier to stay in.",
                          step: 0.01)
-                    Divider()
-                    toggle("Frame everyone", $m.frameEveryone)
-                    Text("With two or more people in view, Follow me aims at the middle of the group and zooms out until everyone's in; back to just you once they've gone.")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    toggle("Frame everyone", $m.frameEveryone,
+                           "With two or more people in view, Follow me zooms out to fit everyone, and back to you once they've gone.")
                 }
             }
             card {
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     toggle("Live preview in the menu", $m.previewOn)
-                    Divider()
-                    toggle("Open when a meeting starts", $m.autoOpen)
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("When a meeting starts").font(.system(size: 12))
-                            Spacer()
-                            Picker("", selection: $m.meetingStartAction) {
-                                Text("Do nothing").tag("none")
-                                Text("Follow me").tag("follow")
-                                ForEach(1...4, id: \.self) { i in
-                                    Text(m.state?.presets[String(i)] == nil ? "Shot \(i) (empty)" : "Go to shot \(i)").tag("shot\(i)")
-                                }
-                            }
-                            .fixedSize()
-                        }
-                        HStack {
-                            Text("When it ends").font(.system(size: 12))
-                            Spacer()
-                            Picker("", selection: $m.meetingEndAction) {
-                                Text("Do nothing").tag("none")
-                                Text("Stop Follow me").tag("stop-follow")
-                                Text("Turn away").tag("away")
-                                Text("Go back to before").tag("back")
-                            }
-                            .fixedSize()
-                        }
-                        Text("A meeting is any app turning the camera on (Zoom, Meet, Teams, FaceTime…). It's over once the camera has been off for 5 seconds.")
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .labelsHidden().pickerStyle(.menu).controlSize(.small)
-                    Divider()
                     toggle("Open at login", Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) }))
                 }
             }
             card {
                 VStack(alignment: .leading, spacing: 8) {
-                    toggle("Keyboard shortcuts everywhere", $m.hotkeysOn)
+                    Text("Meetings").font(.system(size: 12, weight: .semibold))
+                        .help("A meeting is any app turning the camera on (Zoom, Meet, Teams, FaceTime…). It's over once the camera has been off for 5 seconds.")
+                    toggle("Open the menu", $m.autoOpen)
+                    picker("When one starts", $m.meetingStartAction,
+                           [("none", "Do nothing"), ("follow", "Follow me")]
+                           + (1...4).map { i in ("shot\(i)", m.state?.presets[String(i)] == nil ? "Shot \(i) (empty)" : "Go to shot \(i)") })
+                    picker("When it ends", $m.meetingEndAction,
+                           [("none", "Do nothing"), ("stop-follow", "Stop Follow me"), ("away", "Turn away"), ("back", "Go back to before")])
+                }
+            }
+            card {
+                VStack(alignment: .leading, spacing: 8) {
+                    toggle("Hand gestures", $m.gesturesOn,
+                           "Hand clear of your face, held still. Watched only while the camera is on anyway: in a call, with Follow me, or with the preview.")
+                    if m.gesturesOn {
+                        toggle("Zoom and point too", $m.gestureExtras)
+                        Text(m.gestureExtras ? "✋ Follow me · ☝️ zoom in · ✊ zoom out · 👉 turn" : "✋ held 1.5 s: Follow me on or off")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            card {
+                VStack(alignment: .leading, spacing: 6) {
+                    toggle("Keyboard shortcuts", $m.hotkeysOn,
+                           "⌃⌥ shortcuts that work in any app. Links like pocket3bar://shot/1 do the same from Shortcuts or a Stream Deck.")
                     if m.hotkeysOn {
-                        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
-                            ForEach(Shortcuts.help, id: \.0) { keys, what in
-                                GridRow {
-                                    Text(keys).font(.system(size: 11, weight: .medium)).monospacedDigit()
-                                    Text(what).font(.system(size: 11)).foregroundStyle(.secondary)
+                        Button { withAnimation(.easeInOut(duration: 0.15)) { showKeys.toggle() } } label: {
+                            HStack(spacing: 3) {
+                                Text(showKeys ? "Hide the list" : "Show the list").font(.system(size: 11))
+                                Image(systemName: showKeys ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .semibold))
+                            }
+                            .foregroundStyle(.secondary).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if showKeys {
+                            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
+                                ForEach(Shortcuts.help, id: \.0) { keys, what in
+                                    GridRow {
+                                        Text(keys).font(.system(size: 11, weight: .medium)).monospacedDigit()
+                                        Text(what).font(.system(size: 11)).foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }
@@ -2869,45 +2866,12 @@ struct SettingsPage: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    Text("Links like pocket3bar://shot/1 do the same from the Shortcuts app or a Stream Deck.")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             card {
-                VStack(alignment: .leading, spacing: 6) {
-                    toggle("Hand gestures", $m.gesturesOn)
-                    if m.gesturesOn {
-                        toggle("Zoom and point too", $m.gestureExtras)
-                    }
-                    Text(m.gestureExtras
-                         ? "Raise your hand clear of your face and hold it still. Open hand (1.5 s): Follow me on or off. Index finger up: zoom in; raised fist: zoom out (again every moment while held). Point sideways: the camera turns that way until your hand comes down. Watched only while the camera is on anyway: in a call, with Follow me, or with the preview."
-                         : "Raise an open hand clear of your face and hold it still for 1.5 s to turn Follow me on or off. Watched only while the camera is on anyway: in a call, with Follow me, or with the preview.")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            card {
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Debug windows").font(.system(size: 12, weight: .semibold))
-                        Text("What the camera sees and why: Follow me, hands, the horizon, and the room scan in 3D.")
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                    Button("Open") { m.onOpenDebug?(nil) }.controlSize(.small)
-                }
-                Divider()
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Web panel").font(.system(size: 12, weight: .semibold))
-                        Text("The same controls in a browser tab, with keyboard shortcuts.")
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                    Button("Open") { NSWorkspace.shared.open(BASE) }.controlSize(.small)
+                VStack(spacing: 8) {
+                    opener("Debug window", "What the camera sees and why: Follow me, hands, the horizon, and the room in 3D.") { m.onOpenDebug?(nil) }
+                    opener("Web panel", "The same controls in a browser tab.") { NSWorkspace.shared.open(BASE) }
                 }
             }
             Divider().padding(.horizontal, 4)
@@ -2925,25 +2889,45 @@ struct SettingsPage: View {
 
     func ends(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>,
               _ low: String, _ high: String, _ note: String, step: Double = 1) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.system(size: 12, weight: .semibold))
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 12))
             HStack(spacing: 8) {
                 Text(low).font(.system(size: 10)).foregroundStyle(.secondary)
                 Slider(value: Binding(get: { value.wrappedValue }, set: { value.wrappedValue = ($0 / step).rounded() * step }), in: range)
                     .controlSize(.small)
                 Text(high).font(.system(size: 10)).foregroundStyle(.secondary)
             }
-            Text(note).font(.system(size: 10)).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
+        .help(note)
     }
 
-    func toggle(_ title: String, _ on: Binding<Bool>) -> some View {
+    func toggle(_ title: String, _ on: Binding<Bool>, _ note: String? = nil) -> some View {
         HStack {
             Text(title).font(.system(size: 12))
             Spacer()
             Toggle("", isOn: on).labelsHidden().toggleStyle(.switch).controlSize(.mini)
         }
+        .help(note ?? "")
+    }
+
+    func picker(_ title: String, _ sel: Binding<String>, _ options: [(String, String)]) -> some View {
+        HStack {
+            Text(title).font(.system(size: 12))
+            Spacer()
+            Picker("", selection: sel) {
+                ForEach(options, id: \.0) { Text($0.1).tag($0.0) }
+            }
+            .labelsHidden().pickerStyle(.menu).controlSize(.small).fixedSize()
+        }
+    }
+
+    func opener(_ title: String, _ note: String, _ open: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title).font(.system(size: 12))
+            Spacer()
+            Button("Open", action: open).controlSize(.small)
+        }
+        .help(note)
     }
 }
 
