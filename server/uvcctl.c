@@ -2,6 +2,7 @@
 //
 //   uvcctl get <req hex> <entity> <selector> <len>     one request, then exit
 //   uvcctl set <entity> <selector> <hexbytes>
+//   uvcctl info                                        USB release number (tracks firmware)
 //   uvcctl serve                                       one request per stdin line (same words
 //                                                      as above), one reply line each; finds
 //                                                      the camera once, again after an error
@@ -71,6 +72,15 @@ static int request(int argc, char **argv) {
             printf("ERR bad args\n"); return 1;
         }
         r.bmRequestType = 0x21; r.bRequest = 0x01;   // SET_CUR
+    } else if (argc == 1 && !strcmp(argv[0], "info")) {
+        // USB device release number (bcdDevice): changes with the camera's firmware.
+        const char *why = open_dev();
+        if (why) { printf("ERR %s\n", why); return 2; }
+        UInt16 bcd = 0;
+        IOReturn kr = (*dev)->GetDeviceReleaseNumber(dev, &bcd);
+        if (kr) { printf("ERR 0x%08x\n", kr); close_dev(); return 3; }
+        printf("%04x\n", bcd);
+        return 0;
     } else { printf("ERR bad args\n"); return 1; }
     r.wValue = sel << 8; r.wIndex = ent << 8; r.wLength = n;
     const char *why = open_dev();
@@ -107,6 +117,6 @@ static int serve(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "serve")) return serve();
-    if (argc < 2) { fprintf(stderr, "usage: uvcctl get REQ ENTITY SEL LEN | set ENTITY SEL HEX | serve\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: uvcctl get REQ ENTITY SEL LEN | set ENTITY SEL HEX | info | serve\n"); return 1; }
     return request(argc - 1, argv + 1);
 }

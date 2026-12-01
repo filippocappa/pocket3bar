@@ -66,11 +66,22 @@ Pocket3Bar (SwiftUI menu bar app)
 
 Notes on what we found about the camera, including what didn't work, are in [docs/FINDINGS.md](docs/FINDINGS.md).
 
+- **Firmware check:** none of this is documented by DJI, so on connect the server compares the camera's USB release number and control ranges with the ones Pocket3Bar was tested on. If a firmware update changed them, the menu shows a warning. Once a new firmware is tested, add it to `TESTED_FIRMWARE` in `server/server.py`.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+No camera needed: the server runs against `tests/fake_uvcctl.py`, which acts like a Pocket 3. The tests cover gimbal limits, glides, presets, the firmware check, which requests the server accepts, helper restarts, and `uvcctl`'s input checks (compiled with clang). GitHub Actions builds the app and runs them on every push.
+
 ## Repository layout
 
 ```
 app/        Pocket3Bar.swift (the whole menu bar app), Info.plist
 server/     server.py (panel server + API), panel.html (web panel), uvcctl.c (USB helper)
+tests/      test_server.py, fake_uvcctl.py (a pretend camera)
 scripts/    make-signing-identity.sh
 build.sh    builds build/Pocket3Bar.app (--install copies it to ~/Applications)
 ```

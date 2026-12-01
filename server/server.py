@@ -21,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-UVCCTL = os.path.join(HERE, "uvcctl")
+UVCCTL = os.environ.get("POCKET3_UVCCTL", os.path.join(HERE, "uvcctl"))   # tests swap in a fake
 # Presets live outside the code folder (which may be inside the signed app bundle).
 DATA_DIR = os.environ.get("POCKET3_DATA",
                           os.path.expanduser("~/Library/Application Support/Pocket3Bar"))
@@ -38,6 +38,12 @@ PAN_LIMITS = {"front": (-35, 40), "selfie": (145, 215)}
 GLIDE_TIMEOUT = 0.5   # s: a glide speed lapses (eases to a stop) if the page stops renewing it
 GLIDE_EASE = 0.25     # s: time constant for easing between speeds
 
+# What Pocket3Bar was tested against. None of the camera's webcam behaviour is documented
+# by DJI, so if a firmware update changes the USB release number or the control ranges,
+# the menu says so instead of quietly misbehaving. Add a release here once it's tested.
+TESTED_FIRMWARE = {"0504"}   # USB bcdDevice, as `uvcctl info` prints it
+TESTED_RANGES = {"pan": [-35.0, 215.0], "tilt": [-90.0, 90.0], "zoom": [1.0, 4.0], "roll": [-30, 30]}
+
 _lock = threading.Lock()
 
 
@@ -45,6 +51,7 @@ class CameraError(Exception):
     pass
 
 
+HELPER_TIMEOUT = 3   # s: a helper that takes longer is restarted
 _helper = None   # a long-running `uvcctl serve`: one request per line, one reply per line
 
 
@@ -73,7 +80,7 @@ def _run(*args):
         try:
             _helper.stdin.write(" ".join(map(str, args)) + "\n")
             _helper.stdin.flush()
-            if not select.select([_helper.stdout], [], [], 3)[0]:
+            if not select.select([_helper.stdout], [], [], HELPER_TIMEOUT)[0]:
                 raise TimeoutError
             out = _helper.stdout.readline().strip()
             if not out and _helper.poll() is not None:
@@ -107,6 +114,17 @@ def read_ranges():
     }
 
 
+def untested(firmware, ranges):
+    """A warning if this camera doesn't look like the one Pocket3Bar was tested with."""
+    if ranges != TESTED_RANGES:
+        return ("The camera reports different control ranges than Pocket3Bar was tested with "
+                "(a firmware update?). Moves may not behave as expected.")
+    if firmware not in TESTED_FIRMWARE:
+        return (f"Camera firmware {firmware} hasn't been tested with Pocket3Bar. "
+                "If something misbehaves, that's the likely reason.")
+    return None
+
+
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
@@ -114,6 +132,8 @@ def clamp(v, lo, hi):
 class Gimbal:
     def __init__(self):
         self.ranges = None
+        self.firmware = None
+        self.warning = None   # set when the camera differs from the tested one
         self.target = None   # (pan, tilt) degrees, or None when released
         self.hold = False
         # Glide mode (face tracking): the page sends a speed; the loop eases toward it
@@ -125,7 +145,9 @@ class Gimbal:
 
     def ensure(self):
         if self.ranges is None:
-            self.ranges = read_ranges()
+            ranges, firmware = read_ranges(), _run("info").hex()   # both, or retry next time
+            self.firmware, self.warning = firmware, untested(firmware, ranges)
+            self.ranges = ranges
 
     def position(self):
         p, t = struct.unpack("<ii", get("81", PANTILT, 8))
@@ -226,6 +248,8 @@ def state():
         "facing": "selfie" if pan > 90 else "front",
         "target": [round(x, 2) for x in gimbal.target] if gimbal.target else None,
         "ranges": gimbal.ranges,
+        "firmware": gimbal.firmware,
+        "warning": gimbal.warning,
         "presets": load_presets(),
     }
 

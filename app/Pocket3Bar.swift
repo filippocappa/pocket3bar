@@ -33,6 +33,7 @@ struct CamState: Decodable {
     let hold: Bool
     let facing: String
     let ranges: Ranges
+    let warning: String?   // the camera differs from the one Pocket3Bar was tested with
     let presets: [String: Preset]
 }
 struct APIError: Decodable { let error: String? }
@@ -642,6 +643,10 @@ struct PanelView: View {
             }
             if let e = m.error, m.state != nil {
                 Text(e).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            if let w = m.state?.warning {
+                Label(w, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Divider()
             footer

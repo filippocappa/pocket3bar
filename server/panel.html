@@ -145,7 +145,7 @@ async function api(path, body) {
     const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || r.statusText);
-    render(j); $("err").textContent = "";
+    render(j); $("err").textContent = j.warning || "";   // untested camera firmware
     return j;
   } catch (e) {
     $("dot").classList.remove("on"); $("conn").textContent = "Not connected";

@@ -1,0 +1,12 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the app (Swift app + uvcctl helper)
+        run: ./build.sh
+      - name: Tests (no camera needed)
+        run: python3 -X dev -m unittest discover -s tests -v
