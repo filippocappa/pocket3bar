@@ -23,6 +23,17 @@ echo "compiling Pocket3Bar"
 swiftc -O -swift-version 5 -parse-as-library -o "$APP/Contents/MacOS/Pocket3Bar" app/Pocket3Bar.swift
 cp app/Info.plist "$APP/Contents/Info.plist"
 
+# The icon: app/AppIcon.icon is the Icon Composer file. With Xcode, actool turns it into the
+# macOS 26 icon (Assets.car) plus AppIcon.icns for older macOS; without Xcode the .icns
+# kept next to it is used.
+if xcrun --find actool >/dev/null 2>&1; then
+  xcrun actool "$PWD/app/AppIcon.icon" --compile "$PWD/$APP/Contents/Resources" --platform macosx \
+    --minimum-deployment-target 14.0 --app-icon AppIcon \
+    --output-partial-info-plist "$(mktemp -d)/icon.plist" >/dev/null
+else
+  cp app/AppIcon.icns "$APP/Contents/Resources/"
+fi
+
 if security find-identity -p codesigning 2>/dev/null | grep -q "\"$IDENT\""; then
   SIGN="$IDENT"
 else

@@ -360,8 +360,8 @@ final class Model: ObservableObject {
                 try await Depth.install { [weak self] s in self?.room.status = s }
                 room.status = "Working out the depth in \(stops.count) views…"
                 let t0 = CACurrentMediaTime()
-                let say: @Sendable (String) -> Void = { s in
-                    Task { @MainActor [weak self] in
+                let say: @Sendable (String) -> Void = { [weak self] s in
+                    Task { @MainActor in
                         guard let self, self.room.busy else { return }
                         self.room.status = s + String(format: " %.0f s", CACurrentMediaTime() - t0)
                     }
