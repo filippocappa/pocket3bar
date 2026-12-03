@@ -1,8 +1,22 @@
+<div align="center">
+
+<img src=".github/icon.png" width="128" height="128" alt="Pocket3Bar app icon">
+
 # Pocket3Bar
 
-Turn a **DJI Osmo Pocket 3** into a smart webcam on your Mac. It runs in the menu bar and drives the gimbal while the Pocket is plugged in as a USB webcam. Follow me keeps you in shot as you move round the room and frames everyone when others join. You can also control it with hand gestures and keyboard shortcuts, make slow cinematic moves between saved shots, and have it set itself up when a meeting starts.
+**Turn a DJI Osmo Pocket 3 into a smart webcam on your Mac.**
 
-It uses only the camera's standard USB webcam (UVC) controls. No DJI software, no firmware changes, no Bluetooth.
+A native macOS menu bar app that drives the gimbal while the Pocket is plugged in as a webcam.<br>
+Follow me keeps you in shot, hand gestures and shortcuts move it, and it sets itself up when a meeting starts.<br>
+Only the standard USB webcam (UVC) controls: no DJI software, no firmware changes, no Bluetooth.
+
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white)](#requirements)
+[![Swift 5](https://img.shields.io/badge/Swift-5-F05138?logo=swift&logoColor=white)](https://swift.org)
+[![Version](https://img.shields.io/badge/version-1.0-blue)](app/Info.plist)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/filippocappa/pocket3bar/actions/workflows/ci.yml/badge.svg)](https://github.com/filippocappa/pocket3bar/actions/workflows/ci.yml)
+
+</div>
 
 > **Experimental, and feedback is very welcome.** I've only tried this on my own Pocket 3, my own Mac and my own room. Nobody else has used it yet. Features marked *experimental* below are the newest or the most likely to behave differently in your setup. If you try it, please [open an issue](https://github.com/filippocappa/pocket3bar/issues) with what worked, what didn't, your macOS version and the camera firmware (the menu warns you if it's one I haven't tested). The logs in `~/Library/Logs/Pocket3Bar*.log` help a lot.
 >
@@ -10,7 +24,7 @@ It uses only the camera's standard USB webcam (UVC) controls. No DJI software, n
 
 This started as a fork of [Travis Oberlander's pocket3bar](https://github.com/travisoberlander/pocket3bar), which worked out how to drive the Pocket 3's gimbal over plain UVC and built the first menu bar app around it (see [Credits](#credits)). Since then it has grown to about five times its size, and most of the features below were added here.
 
-<p align="center"><img src="docs/images/menu.png" width="392" alt="The Pocket3Bar menu: live preview, face tracking, gimbal d-pad with Hold and Release, zoom and roll sliders, presets, and Open at login"></p>
+---
 
 ## Features
 
