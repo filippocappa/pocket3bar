@@ -1,5 +1,10 @@
 name: CI
-on: [push, pull_request]
+on:
+  # Not main: it gets the same commits as improvements, and a result belongs to the commit,
+  # so a second run would only wait in the queue for a Mac to check the same thing.
+  push:
+    branches-ignore: [main]
+  pull_request:
 
 # A newer push to the same branch cancels the run it replaces.
 concurrency:
