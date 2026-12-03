@@ -2,6 +2,7 @@
 # Build Pocket3Bar.app into ./build
 #   ./build.sh            build only
 #   ./build.sh --install  build, then copy to ~/Applications and register the pocket3bar:// link
+#   SWIFT_OPT=-Onone ./build.sh   quicker unoptimised build (what CI does: it only checks it compiles)
 # Signing: uses the "Pocket3Bar Local Signing" identity if it's in your keychain (create it
 # once with scripts/make-signing-identity.sh) so macOS keeps the camera permission across
 # rebuilds; otherwise signs ad-hoc, and macOS asks for camera access again after each build.
@@ -20,7 +21,7 @@ clang -O2 -o "$RES/uvcctl" server/uvcctl.c -framework IOKit -framework CoreFound
 cp server/server.py server/panel.html "$RES/"
 
 echo "compiling Pocket3Bar"
-swiftc -O -swift-version 5 -parse-as-library -o "$APP/Contents/MacOS/Pocket3Bar" app/Pocket3Bar.swift
+swiftc "${SWIFT_OPT:--O}" -swift-version 5 -parse-as-library -o "$APP/Contents/MacOS/Pocket3Bar" app/Pocket3Bar.swift
 cp app/Info.plist "$APP/Contents/Info.plist"
 
 # The icon: app/AppIcon.icon is the Icon Composer file. With Xcode, actool turns it into the

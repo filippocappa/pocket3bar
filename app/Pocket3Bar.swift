@@ -746,7 +746,13 @@ final class Model: ObservableObject {
         }
         let d = c.direction(pan: s.pan, tilt: s.tilt, zoom: s.zoom, half: T, u: u.x, v: u.y, sign: sign)
         // The face's width as an angle (its tangent): 2T across the picture at 1×.
-        let dist = f.map { Float(0.15 / ($0.width * 2 * T / max(1, s.zoom))) } ?? lastDist ?? 1.2
+        let dist: Float
+        if let f {
+            let angle: Double = Double(f.width) * 2 * T / max(1, s.zoom)
+            dist = Float(0.15 / angle)
+        } else {
+            dist = lastDist ?? 1.2
+        }
         if f != nil { lastDist = dist }
         lastPersonAt = now
         room.personLost = false
@@ -4002,8 +4008,9 @@ enum Depth {
         out.mid = mid
         var plan: [(Float, Float, Int)] = []   // seen from above, wall height only: for checking
         var wallish: [Bool] = []   // per point: above the camera and not a person, so most likely wall
-        out.note = views.map { String(format: "%.0f/%.0f°: ×%.2f", $0.s.pan, $0.s.tilt, 1 / $0.k) }.joined(separator: ", ")
-            + String(format: "; pairs off by %.0f%% after", 100 * (exp(fit.reduce(0, +) / Double(max(1, fit.count))) - 1))
+        let scales: String = views.map { String(format: "%.0f/%.0f°: ×%.2f", $0.s.pan, $0.s.tilt, 1 / $0.k) }.joined(separator: ", ")
+        let meanFit: Double = fit.reduce(0, +) / Double(max(1, fit.count))
+        out.note = scales + String(format: "; pairs off by %.0f%% after", 100 * (exp(meanFit) - 1))
         for (k, v) in views.enumerated() {
             let m = v.map, w = v.s.image.width, h = v.s.image.height
             let x0 = max(0, Int(m.rect.minX.rounded(.up))), x1 = min(m.w, Int(m.rect.maxX)) - 1
@@ -4257,7 +4264,9 @@ enum Depth {
         }
         let lineLen = lineHist.reduce(0, +), wallsSay = best.deg
         if lineLen >= 4 {
-            let wide = (0..<180).map { b in (-3...3).reduce(Float(0)) { $0 + lineHist[(b + $1 + 180) % 180] } }
+            let wide: [Float] = (0..<180).map { (b: Int) -> Float in
+                (-3...3).reduce(Float(0)) { (acc: Float, k: Int) -> Float in acc + lineHist[(b + k + 180) % 180] }
+            }
             let peak = wide.indices.max { wide[$0] < wide[$1] }!
             // The middle of what's near the peak (going round at 0/90).
             var sum: Float = 0, wsum: Float = 0
@@ -4370,7 +4379,10 @@ enum Depth {
             fill[b] = rp + (rn - rp) * f
         }
         var smooth = fill
-        for b in 0..<360 { smooth[b] = (-3...3).reduce(Float(0)) { $0 + fill[(b + $1 + 360) % 360] } / 7 }
+        for b in 0..<360 {
+            let sum: Float = (-3...3).reduce(Float(0)) { (acc: Float, k: Int) -> Float in acc + fill[(b + k + 360) % 360] }
+            smooth[b] = sum / 7
+        }
         func scale(_ x: Float, _ z: Float) -> Float {
             let a = azBin(x, z) - 0.5, i = Int(floor(a)), f = a - floor(a)
             return smooth[(i + 360) % 360] * (1 - f) + smooth[(i + 1 + 360) % 360] * f
@@ -4415,9 +4427,12 @@ enum Depth {
                 }
             }
             let open = (0..<nb).map { deep[$0] >= 20 && 2 * deep[$0] >= on[$0] }
-            profile.append("\(["+a", "-a", "+b", "-b"][side]) " + (0..<nb).map { b in
-                deep[b] + on[b] < 20 ? " " : String(min(9, 10 * deep[b] / (deep[b] + on[b])))
-            }.joined())
+            let row: String = (0..<nb).map { (b: Int) -> String in
+                let n: Int = deep[b] + on[b]
+                return n < 20 ? " " : String(min(9, 10 * deep[b] / n))
+            }.joined()
+            let sideName: String = ["+a", "-a", "+b", "-b"][side]
+            profile.append(sideName + " " + row)
             // Runs of open bins (one closed bin inside a run is let through), half a metre or more.
             var found: [RoomCloud.Notch] = []
             var b = 0
@@ -4828,7 +4843,10 @@ struct Room3D: NSViewRepresentable {
         cam.camera?.zFar = 200
         cam.camera?.fieldOfView = 60
         // Far enough back to see it all (the sizes are metres).
-        let rs = stride(from: 0, to: cloud.xyz.count, by: 3).map { (cloud.xyz[$0] * cloud.xyz[$0] + cloud.xyz[$0 + 2] * cloud.xyz[$0 + 2]).squareRoot() }.sorted()
+        let rs: [Float] = stride(from: 0, to: cloud.xyz.count, by: 3).map { (i: Int) -> Float in
+            let x: Float = cloud.xyz[i], z: Float = cloud.xyz[i + 2]
+            return (x * x + z * z).squareRoot()
+        }.sorted()
         let R = CGFloat(rs.isEmpty ? 3 : rs[rs.count * 9 / 10])
         if cloud.box.count == 4 {
             // High above the room, on the side where the camera stands (the side it saw least,

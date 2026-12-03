@@ -1,12 +1,18 @@
 name: CI
 on: [push, pull_request]
 
+# A newer push to the same branch cancels the run it replaces.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - name: Build the app (Swift app + uvcctl helper)
-        run: ./build.sh
+        # Unoptimised: CI only checks it compiles, and -O roughly doubles the compile time.
+        run: SWIFT_OPT=-Onone ./build.sh
       - name: Tests (no camera needed)
         run: python3 -X dev -m unittest discover -s tests -v
